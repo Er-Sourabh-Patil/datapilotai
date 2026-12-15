@@ -175,7 +175,7 @@ def ingest_csv(
             uploaded_by = "unknown"
 
     statement = (
-        f"INSERT INTO {METADATA_TABLE} VALUES (current_timestamp(), "
+        "INSERT INTO " + METADATA_TABLE + " VALUES (current_timestamp(), "
         ":project, :file_name, :volume_path, :size_bytes, :uploaded_by, "
         "'success', 'phase 2 bronze landing')"
     )
@@ -194,10 +194,10 @@ def ingest_csv(
 def fetch_history(w: Any, project: str, limit: int = 20) -> list[dict[str, Any]]:
     """Return the most recent ingestion audit rows for a project."""
     statement = (
-        f"SELECT ingested_at, file_name, volume_path, size_bytes, "
-        f"uploaded_by, status FROM {METADATA_TABLE} "
-        f"WHERE project_name = :project "
-        f"ORDER BY ingested_at DESC LIMIT {int(limit)}"
+        "SELECT ingested_at, file_name, volume_path, size_bytes, "
+        "uploaded_by, status FROM " + METADATA_TABLE + " "
+        "WHERE project_name = :project "
+        "ORDER BY ingested_at DESC LIMIT " + str(int(limit))
     )
     parameters = [_param("project", safe_name(project))]
     return _rows(_run_sql(w, get_warehouse_id(w), statement, parameters))
