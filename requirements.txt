@@ -1,1 +1,2 @@
 streamlit>=1.40
+databricks-sdk>=0.100

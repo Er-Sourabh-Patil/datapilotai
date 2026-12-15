@@ -1,10 +1,12 @@
 """DataPilot AI — Agentic Big Data Engineering & Analytics Platform.
 
 Phase 1: Streamlit shell with home page and project navigation.
-Each later phase plugs a workflow step into the PAGES registry below.
+Phase 2: CSV upload, validation and Bronze landing in a Unity Catalog Volume.
 """
 
 import streamlit as st
+
+import ingest as bronze
 
 st.set_page_config(
     page_title="DataPilot AI",
@@ -13,10 +15,10 @@ st.set_page_config(
 )
 
 # --- Navigation registry -------------------------------------------------
-# label -> (icon, phase, render function)
+# label -> (icon, phase, render function name)
 PAGES = {
     "Home": ("🏠", "1", "render_home"),
-    "Ingest": ("📥", "2", "render_placeholder"),
+    "Ingest": ("📥", "2", "render_ingest"),
     "Transform": ("⚙️", "3", "render_placeholder"),
     "Profile": ("🔍", "4", "render_placeholder"),
     "Clean & Approve": ("🧹", "5", "render_placeholder"),
@@ -25,9 +27,22 @@ PAGES = {
 }
 
 
+@st.cache_resource
+def get_client():
+    """One shared Databricks SDK client per app process.
+
+    Inside Databricks Apps the SDK authenticates automatically using the
+    app's context, so no tokens or secrets appear in source code.
+    """
+    from databricks.sdk import WorkspaceClient
+
+    return WorkspaceClient()
+
+
 # --- Project state -------------------------------------------------------
 def get_projects() -> list[str]:
-    """Projects known to this session (metadata table arrives in Phase 2)."""
+    """Projects known to this session; persisted history comes from the
+    ingestion_metadata table on the Ingest page."""
     if "projects" not in st.session_state:
         st.session_state.projects = []
     return st.session_state.projects
@@ -89,8 +104,8 @@ under your explicit approval into analytics-ready **Gold** tables.
 | Step | Phase | Status |
 | --- | --- | --- |
 | App shell & navigation | 1 | ✅ done |
-| Upload to Bronze Volume | 2 | ⏳ next |
-| PySpark Bronze → Silver | 3 | ⏳ planned |
+| Upload to Bronze Volume | 2 | ✅ done |
+| PySpark Bronze → Silver | 3 | ⏳ next |
 | Data profiling | 4 | ⏳ planned |
 | Cleaning GUI & approval | 5–6 | ⏳ planned |
 | Agents & dashboards | 7–10 | ⏳ planned |
@@ -104,6 +119,79 @@ under your explicit approval into analytics-ready **Gold** tables.
         "→  approved Gold Delta  →  Plotly dashboards + insights",
         language="text",
     )
+
+
+def render_ingest() -> None:
+    st.title("📥 Ingest — land raw files in Bronze")
+    project = st.session_state.get("active_project")
+    if not project:
+        st.warning("Create or select a project in the sidebar first.")
+        return
+    try:
+        safe_project = bronze.safe_name(project)
+    except ValueError as exc:
+        st.error(str(exc))
+        return
+    st.markdown(f"Active project: **{safe_project}**")
+    st.caption(
+        "Files are stored as original bytes in Unity Catalog volume "
+        "`workspace.datapilotai.bronze_raw` — validated first, timestamped on "
+        "landing, and never overwritten."
+    )
+
+    upload = st.file_uploader("CSV file", type=["csv"], accept_multiple_files=False)
+    if upload is None:
+        st.info("Choose a CSV file — it is validated before anything is stored.")
+    else:
+        data = upload.getvalue()
+        report = bronze.validate_csv(data, upload.name)
+        if not report["ok"]:
+            st.error(f"Validation failed: {report['error']}")
+        else:
+            col1, col2, col3 = st.columns(3)
+            col1.metric("Data rows", f"{report['n_rows']:,}")
+            col2.metric("Columns", report["n_columns"])
+            col3.metric("Size", f"{report['size_bytes'] / 1024:.1f} KB")
+            st.caption(
+                f"Delimiter {report['delimiter']!r} · headers: "
+                f"{', '.join(map(str, report['headers']))}"
+            )
+            if report["ragged_rows"]:
+                st.warning(
+                    "Some rows have a different column count (kept as-is in "
+                    f"Bronze): lines {report['ragged_rows']}"
+                )
+            with st.expander("Preview (first 5 data rows)"):
+                st.table(report["preview"][1:])
+
+            if st.button("Land in Bronze", type="primary", use_container_width=True):
+                with st.spinner("Uploading original bytes and writing audit row…"):
+                    try:
+                        result = bronze.ingest_csv(
+                            get_client(), project, upload.name, data
+                        )
+                    except Exception as exc:  # noqa: BLE001 - surface to user
+                        st.error(f"Ingestion failed: {exc}")
+                    else:
+                        st.session_state["last_ingest"] = result
+                        st.rerun()
+
+    last = st.session_state.get("last_ingest")
+    if last:
+        st.success("Stored in Bronze ✅")
+        st.code(last["volume_path"], language="text")
+
+    st.divider()
+    st.subheader("Recent ingestions for this project")
+    try:
+        history = bronze.fetch_history(get_client(), project)
+    except Exception as exc:  # noqa: BLE001 - history is non-critical
+        st.warning(f"Could not load ingestion history: {exc}")
+        return
+    if history:
+        st.dataframe(history, use_container_width=True, hide_index=True)
+    else:
+        st.info("No ingestions recorded for this project yet.")
 
 
 def render_placeholder(label: str) -> None:
@@ -121,10 +209,10 @@ def render_placeholder(label: str) -> None:
 def main() -> None:
     page_label = sidebar()
     renderer = PAGES[page_label][2]
-    if renderer == "render_home":
-        render_home()
-    else:
+    if renderer == "render_placeholder":
         render_placeholder(page_label)
+    else:
+        globals()[renderer]()
 
 
 if __name__ == "__main__":
