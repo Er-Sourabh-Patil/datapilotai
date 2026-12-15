@@ -3,11 +3,13 @@
 Phase 1: Streamlit shell with home page and project navigation.
 Phase 2: CSV upload, validation and Bronze landing in a Unity Catalog Volume.
 Phase 3: PySpark Bronze → Silver transforms via a serverless job.
+Phase 4: Silver data profiling with saved snapshots for cleaning suggestions.
 """
 
 import streamlit as st
 
 import ingest as bronze
+import profile as profiler
 import silver as silver_layer
 
 st.set_page_config(
@@ -22,7 +24,7 @@ PAGES = {
     "Home": ("🏠", "1", "render_home"),
     "Ingest": ("📥", "2", "render_ingest"),
     "Transform": ("⚙️", "3", "render_transform"),
-    "Profile": ("🔍", "4", "render_placeholder"),
+    "Profile": ("🔍", "4", "render_profile"),
     "Clean & Approve": ("🧹", "5", "render_placeholder"),
     "Dashboards": ("📊", "9", "render_placeholder"),
     "Insights": ("💡", "10", "render_placeholder"),
@@ -108,8 +110,8 @@ under your explicit approval into analytics-ready **Gold** tables.
 | App shell & navigation | 1 | ✅ done |
 | Upload to Bronze Volume | 2 | ✅ done |
 | PySpark Bronze → Silver | 3 | ✅ done |
-| Data profiling | 4 | ⏳ next |
-| Cleaning GUI & approval | 5–6 | ⏳ planned |
+| Data profiling | 4 | ✅ done |
+| Cleaning GUI & approval | 5–6 | ⏳ next |
 | Agents & dashboards | 7–10 | ⏳ planned |
 """
     )
@@ -270,6 +272,90 @@ def render_transform() -> None:
         st.dataframe(tables, use_container_width=True, hide_index=True)
     else:
         st.info("No Silver tables yet — run the transform above.")
+
+
+def render_profile() -> None:
+    st.title("🔍 Profile — Silver data quality at a glance")
+    project = st.session_state.get("active_project")
+    if not project:
+        st.warning("Create or select a project in the sidebar first.")
+        return
+    st.markdown(f"Active project: **{bronze.safe_name(project)}**")
+    st.caption(
+        "Profiling runs on the SQL warehouse: row counts, nulls, distincts, "
+        "min/max, mean for numeric columns and top values for text columns. "
+        "Each profile is saved as a snapshot that Phase 5 cleaning suggestions "
+        "will build on."
+    )
+
+    try:
+        tables = silver_layer.list_silver_tables(get_client(), project)
+    except Exception as exc:  # noqa: BLE001 - surface to user
+        st.warning(f"Could not load Silver tables: {exc}")
+        return
+    if not tables:
+        st.info("No Silver tables yet — run a transform on the Transform page first.")
+        return
+
+    latest: dict[str, dict] = {}
+    for row in tables:  # newest first; keep the latest per table
+        latest.setdefault(row["silver_table"], row)
+    table_name = st.selectbox("Silver table to profile", list(latest))
+
+    if st.button("Profile this table", type="primary", use_container_width=True):
+        try:
+            with st.spinner("Computing column statistics…"):
+                result = profiler.profile_table(get_client(), table_name)
+                profiler.save_profile(get_client(), table_name, result)
+        except Exception as exc:  # noqa: BLE001 - surface to user
+            st.error(f"Profiling failed: {exc}")
+        else:
+            st.session_state["last_profile"] = result
+            st.rerun()
+
+    last = st.session_state.get("last_profile")
+    if last and last.get("table") == table_name:
+        col1, col2, col3 = st.columns(3)
+        col1.metric("Rows", f"{last['n_rows']:,}")
+        col2.metric("Columns", last["n_columns"])
+        flagged = sum(1 for c in last["columns"] if c["nulls"] > 0)
+        col3.metric("Columns with nulls", flagged)
+
+        st.subheader("Column statistics")
+        stats = [
+            {
+                "column": c["name"],
+                "type": c["type"],
+                "non-null": c["non_null"],
+                "nulls": c["nulls"],
+                "null %": c["null_pct"],
+                "distinct": c["distinct"],
+                "min": c["min"],
+                "max": c["max"],
+                "mean": c.get("mean"),
+            }
+            for c in last["columns"]
+        ]
+        st.dataframe(stats, use_container_width=True, hide_index=True)
+
+        text_cols = [c for c in last["columns"] if "top_values" in c]
+        if text_cols:
+            st.subheader("Top values (text columns)")
+            for c in text_cols:
+                with st.expander(f"{c['name']} — {c['distinct']} distinct"):
+                    st.table(c["top_values"])
+
+    st.divider()
+    st.subheader("Saved profile snapshots")
+    try:
+        snapshots = profiler.fetch_profiles(get_client(), table_name)
+    except Exception as exc:  # noqa: BLE001 - non-critical
+        st.warning(f"Could not load snapshots: {exc}")
+        return
+    if snapshots:
+        st.dataframe(snapshots, use_container_width=True, hide_index=True)
+    else:
+        st.info("No snapshot yet for this table — run the profile above.")
 
 
 def render_placeholder(label: str) -> None:
