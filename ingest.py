@@ -14,6 +14,8 @@ import re
 import time
 from typing import Any
 
+from databricks.sdk.service.sql import StatementParameterListItem
+
 CATALOG = "workspace"
 SCHEMA = "datapilotai"
 VOLUME = "bronze_raw"
@@ -97,11 +99,6 @@ def validate_csv(data: bytes, file_name: str) -> dict[str, Any]:
     return report
 
 
-def _sql_quote(value: str) -> str:
-    """SQL-literal-quote a value (names above are already quote-free)."""
-    return "'" + value.replace("\\", "\\\\").replace("'", "''") + "'"
-
-
 def get_warehouse_id(w: Any) -> str:
     """Return the first available SQL warehouse id."""
     for warehouse in w.warehouses.list():
@@ -109,10 +106,26 @@ def get_warehouse_id(w: Any) -> str:
     raise RuntimeError("No SQL warehouse is available for metadata logging.")
 
 
-def _run_sql(w: Any, warehouse_id: str, statement: str, timeout_s: int = 120) -> Any:
+def _param(
+    name: str, value: Any, sql_type: str = "STRING"
+) -> StatementParameterListItem:
+    """Bind one statement parameter — never build SQL from user input."""
+    return StatementParameterListItem(name=name, value=value, type=sql_type)
+
+
+def _run_sql(
+    w: Any,
+    warehouse_id: str,
+    statement: str,
+    parameters: list[StatementParameterListItem] | None = None,
+    timeout_s: int = 120,
+) -> Any:
     """Execute SQL and wait for it, polling past the 50s API wait cap."""
     resp = w.statement_execution.execute_statement(
-        statement=statement, warehouse_id=warehouse_id, wait_timeout="50s"
+        statement=statement,
+        warehouse_id=warehouse_id,
+        parameters=parameters,
+        wait_timeout="50s",
     )
     deadline = time.time() + timeout_s
     while resp.status.state.value in ("PENDING", "RUNNING") and time.time() < deadline:
@@ -163,11 +176,17 @@ def ingest_csv(
 
     statement = (
         f"INSERT INTO {METADATA_TABLE} VALUES (current_timestamp(), "
-        f"{_sql_quote(safe_name(project))}, {_sql_quote(safe_name(file_name))}, "
-        f"{_sql_quote(volume_path)}, {len(data)}, {_sql_quote(uploaded_by)}, "
-        f"'success', 'phase 2 bronze landing')"
+        ":project, :file_name, :volume_path, :size_bytes, :uploaded_by, "
+        "'success', 'phase 2 bronze landing')"
     )
-    _run_sql(w, get_warehouse_id(w), statement)
+    parameters = [
+        _param("project", safe_name(project)),
+        _param("file_name", safe_name(file_name)),
+        _param("volume_path", volume_path),
+        _param("size_bytes", len(data), "INT"),
+        _param("uploaded_by", uploaded_by),
+    ]
+    _run_sql(w, get_warehouse_id(w), statement, parameters)
 
     return {**report, "volume_path": volume_path, "uploaded_by": uploaded_by}
 
@@ -177,7 +196,8 @@ def fetch_history(w: Any, project: str, limit: int = 20) -> list[dict[str, Any]]
     statement = (
         f"SELECT ingested_at, file_name, volume_path, size_bytes, "
         f"uploaded_by, status FROM {METADATA_TABLE} "
-        f"WHERE project_name = {_sql_quote(safe_name(project))} "
+        f"WHERE project_name = :project "
         f"ORDER BY ingested_at DESC LIMIT {int(limit)}"
     )
-    return _rows(_run_sql(w, get_warehouse_id(w), statement))
+    parameters = [_param("project", safe_name(project))]
+    return _rows(_run_sql(w, get_warehouse_id(w), statement, parameters))
