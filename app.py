@@ -8,6 +8,7 @@ Phase 5: typed JSON cleaning plans — build, validate and preview without writi
 """
 
 import json
+from typing import Any
 
 import streamlit as st
 
@@ -34,7 +35,7 @@ PAGES = {
     "Clean & Approve": ("🧹", "5", "render_clean"),
     "AI Agents": ("🤖", "7", "render_agents"),
     "Dashboards": ("📊", "9", "render_dashboards"),
-    "Insights": ("💡", "10", "render_placeholder"),
+    "Insights": ("💡", "10", "render_insights"),
 }
 
 
@@ -123,7 +124,7 @@ under your explicit approval into analytics-ready **Gold** tables.
 | AI agents (schema + transform) | 7 | ✅ done |
 | Multi-format + API ingestion | 8 | ✅ done |
 | Manual dashboards (Plotly) | 9 | ✅ done |
-| AI dashboards & insights | 10 | ⏳ planned |
+| AI dashboards & insights | 10 | ✅ done |
 """
     )
 
@@ -883,6 +884,46 @@ def render_agents() -> None:
     show_agent_result("transform", "Transformation agent suggestions")
 
 
+def _plot_chart_preview(client: Any, cfg: dict, gold_table: str, key: str = "pv") -> bool:
+    """Run one chart's query and render its Plotly preview.
+
+    Returns True when the query ran (even with zero rows) — False only on error.
+    """
+    import pandas as pd
+    import plotly.express as px
+
+    head = cfg.get("title") or (cfg["agg"] + " by " + cfg["x"] if cfg["agg"] else cfg["x"])
+    st.markdown("**" + head + "**")
+    try:
+        result = dashboard_layer.run_chart_query(client, cfg, gold_table)
+    except Exception as exc:  # noqa: BLE001 - surface to user
+        st.error("Chart failed: " + str(exc))
+        return False
+    df = pd.DataFrame(result["rows"])
+    if df.empty:
+        st.warning("No rows returned for this chart.")
+        return True
+    if cfg["agg"]:
+        ycol = next(c for c in df.columns if c != cfg["x"])
+        df[ycol] = pd.to_numeric(df[ycol], errors="coerce")
+        df[cfg["x"]] = df[cfg["x"]].astype(str)
+        if cfg["chart"] == "line":
+            fig = px.line(df, x=cfg["x"], y=ycol, markers=True)
+        elif cfg["chart"] == "area":
+            fig = px.area(df, x=cfg["x"], y=ycol)
+        elif cfg["chart"] == "pie":
+            fig = px.pie(df, names=cfg["x"], values=ycol)
+        else:
+            fig = px.bar(df, x=cfg["x"], y=ycol)
+        st.plotly_chart(fig, use_container_width=True, key=key)
+    elif cfg["chart"] == "scatter" and cfg["y"]:
+        df[cfg["y"]] = pd.to_numeric(df[cfg["y"]], errors="coerce")
+        st.plotly_chart(px.scatter(df, x=cfg["x"], y=cfg["y"]), use_container_width=True, key=key)
+    else:
+        st.dataframe(df, use_container_width=True)
+    return True
+
+
 def render_dashboards() -> None:
     st.title("📊 Dashboards — charts over approved Gold data")
     st.caption(
@@ -1002,41 +1043,7 @@ def render_dashboards() -> None:
             if st.session_state.get("dash_preview"):
                 ok_all = True
                 for i, cfg in enumerate(charts):
-                    head = cfg.get("title") or (cfg["agg"] + " by " + cfg["x"] if cfg["agg"] else cfg["x"])
-                    st.markdown("**" + head + "**")
-                    try:
-                        result = dashboard_layer.run_chart_query(client, cfg, gold_table)
-                    except Exception as exc:  # noqa: BLE001 - surface to user
-                        st.error("Chart " + str(i + 1) + " failed: " + str(exc))
-                        ok_all = False
-                        continue
-                    df = pd.DataFrame(result["rows"])
-                    if df.empty:
-                        st.warning("No rows returned for this chart.")
-                        continue
-                    if cfg["agg"]:
-                        ycol = next(c for c in df.columns if c != cfg["x"])
-                        df[ycol] = pd.to_numeric(df[ycol], errors="coerce")
-                        df[cfg["x"]] = df[cfg["x"]].astype(str)
-                        if cfg["chart"] == "bar":
-                            fig = px.bar(df, x=cfg["x"], y=ycol)
-                        elif cfg["chart"] == "line":
-                            fig = px.line(df, x=cfg["x"], y=ycol, markers=True)
-                        elif cfg["chart"] == "area":
-                            fig = px.area(df, x=cfg["x"], y=ycol)
-                        elif cfg["chart"] == "pie":
-                            fig = px.pie(df, names=cfg["x"], values=ycol)
-                        else:
-                            fig = px.bar(df, x=cfg["x"], y=ycol)
-                        st.plotly_chart(fig, use_container_width=True, key="pv_" + str(i))
-                    elif cfg["chart"] == "scatter" and cfg["y"]:
-                        df[cfg["y"]] = pd.to_numeric(df[cfg["y"]], errors="coerce")
-                        st.plotly_chart(
-                            px.scatter(df, x=cfg["x"], y=cfg["y"]),
-                            use_container_width=True, key="pv_" + str(i),
-                        )
-                    else:
-                        st.dataframe(df, use_container_width=True)
+                    ok_all = _plot_chart_preview(client, cfg, gold_table, key="pv_" + str(i)) and ok_all
                 if ok_all:
                     st.success("Preview OK — save the dashboard below.")
 
@@ -1097,6 +1104,148 @@ def render_dashboards() -> None:
                         st.error(f"Delete failed: {exc}")
                     else:
                         st.rerun()
+
+
+def render_insights() -> None:
+    st.title("💡 Insights — AI dashboards & business insights")
+    st.caption(
+        "The **Dashboard Agent** turns a plain-language request into validated "
+        "chart specs, previewed with real query results before anything is saved. "
+        "The **Business Insights Agent** works from a facts snapshot computed "
+        "from your Gold table — every number it states is verified against "
+        "those facts, and anything unverified is rejected. AI suggests — you decide."
+    )
+    client = get_client()
+    project = st.session_state.get("active_project")
+    if not project:
+        st.warning("Create or select a project in the sidebar first.")
+        return
+    try:
+        gold_tables = dashboard_layer.list_gold_tables(client)
+    except Exception as exc:  # noqa: BLE001 - surface to user
+        st.error(f"Could not reach the SQL warehouse: {exc}")
+        return
+    if not gold_tables:
+        st.info("No Gold tables yet — approve and publish a cleaning plan first.")
+        return
+
+    dash_tab, ins_tab = st.tabs(["🤖 AI dashboard", "💡 Business insights"])
+
+    # --- Dashboard Agent --------------------------------------------------
+    with dash_tab:
+        gold_table = st.selectbox("Gold dataset", gold_tables, key="ai_gold")
+        try:
+            cols = dashboard_layer.list_columns(client, gold_table)
+        except Exception as exc:  # noqa: BLE001 - surface to user
+            st.error(f"Could not read columns: {exc}")
+            return
+        st.caption("Columns: " + " · ".join(
+            f"{c['column_name']} ({c['data_type']})" for c in cols
+        ))
+        request = st.text_area(
+            "Describe the dashboard you want",
+            placeholder="e.g. a bar chart of registration counts by district, "
+                        "and a table of the top enterprise activities",
+            key="ai_dash_request",
+        )
+        if st.button("✨ Generate charts", type="primary", use_container_width=True):
+            if len(request.strip()) < 5:
+                st.error("Describe the dashboard first (a short sentence is enough).")
+            else:
+                try:
+                    with st.spinner("Asking the Dashboard Agent…"):
+                        result = ai_agents.suggest_dashboard_charts(
+                            client, request.strip(), gold_table, cols
+                        )
+                except Exception as exc:  # noqa: BLE001 - surface to user
+                    st.error(f"Dashboard agent failed: {exc}")
+                else:
+                    st.session_state["ai_dash_result"] = {**result, "gold_table": gold_table}
+
+        result = st.session_state.get("ai_dash_result")
+        if result and result.get("gold_table") == gold_table:
+            charts = result.get("charts") or []
+            if not charts:
+                st.warning("The model produced no valid charts — try rewording the request.")
+            else:
+                st.markdown(f"**{len(charts)} chart(s) suggested** — live preview from real data:")
+                for i, cfg in enumerate(charts):
+                    with st.expander(
+                        f"{i + 1}. {cfg.get('title') or cfg['x']} ({cfg['chart']})",
+                        expanded=True,
+                    ):
+                        try:
+                            chart_sql = dashboard_layer.build_chart_sql(cfg, gold_table)[0]
+                        except ValueError as exc:
+                            chart_sql = "(invalid: " + str(exc) + ")"
+                        st.caption("```sql\n" + chart_sql + "\n```")
+                        _plot_chart_preview(client, cfg, gold_table, key="aip_" + str(i))
+                st.divider()
+                dash_title = st.text_input(
+                    "Dashboard title", value="AI: " + request.strip()[:60], key="ai_dash_title"
+                )
+                if st.button("💾 Save AI dashboard", type="primary", use_container_width=True):
+                    if not dash_title.strip():
+                        st.error("Give the dashboard a title first.")
+                    else:
+                        with st.spinner("Saving dashboard config…"):
+                            try:
+                                saved = dashboard_layer.save_dashboard(
+                                    client, project, gold_table, dash_title.strip(), charts
+                                )
+                            except Exception as exc:  # noqa: BLE001 - surface to user
+                                st.error(f"Could not save: {exc}")
+                            else:
+                                st.session_state.pop("ai_dash_result", None)
+                                st.success(
+                                    "Saved ✅ Dashboard **" + saved["dashboard_id"]
+                                    + "** — open it on the Dashboards page."
+                                )
+            if result.get("rejected"):
+                with st.expander("⚠️ Rejected by validation (" + str(len(result["rejected"])) + ")"):
+                    st.dataframe(result["rejected"], use_container_width=True)
+            with st.expander("Raw model reply"):
+                st.code(result.get("raw") or "", language="text")
+
+    # --- Business Insights Agent -----------------------------------------
+    with ins_tab:
+        gold_table2 = st.selectbox("Gold dataset", gold_tables, key="ins_gold")
+        if st.button("💡 Generate insights", type="primary", use_container_width=True):
+            try:
+                with st.spinner("Computing facts from the Gold table…"):
+                    stats = dashboard_layer.compute_stats(client, gold_table2)
+                with st.spinner("Asking the Business Insights Agent…"):
+                    result2 = ai_agents.insights_agent(client, stats)
+            except Exception as exc:  # noqa: BLE001 - surface to user
+                st.error(f"Insights agent failed: {exc}")
+            else:
+                st.session_state["ins_result"] = {**result2, "gold_table": gold_table2}
+
+        result2 = st.session_state.get("ins_result")
+        if result2 and result2.get("gold_table") == gold_table2:
+            facts = result2.get("facts") or {}
+            with st.expander(
+                "📎 Facts used (grounded — " + f"{facts.get('row_count', 0):,}"
+                + " rows analysed)", expanded=False
+            ):
+                st.json(facts)
+            insights = result2.get("insights") or []
+            if not insights:
+                st.warning(
+                    "No verified insights — every suggestion mentioned a number "
+                    "that is not in the computed facts. Regenerate to try again."
+                )
+            for i, item in enumerate(insights):
+                st.markdown(f"**{i + 1}. {item['insight']}**")
+                if item.get("evidence"):
+                    st.caption("Evidence: " + item["evidence"])
+            if result2.get("rejected"):
+                with st.expander(
+                    "⚠️ Rejected — unverified numbers (" + str(len(result2["rejected"])) + ")"
+                ):
+                    st.dataframe(result2["rejected"], use_container_width=True)
+            with st.expander("Raw model reply"):
+                st.code(result2.get("raw") or "", language="text")
 
 
 def render_placeholder(label: str) -> None:

@@ -229,6 +229,65 @@ def run_chart_query(w: Any, chart: dict[str, Any], gold_table: str) -> dict[str,
     return {"sql": sql, "columns": columns, "rows": rows}
 
 
+NUMERIC_TYPES = {"INT", "BIGINT", "DOUBLE", "FLOAT", "DECIMAL", "LONG", "SHORT", "TINYINT"}
+TEXT_TYPES = {"STRING", "VARCHAR", "CHAR"}
+MAX_STAT_COLUMNS = 12
+
+
+def compute_stats(w: Any, gold_table: str) -> dict[str, Any]:
+    """Facts snapshot from a Gold table: row count plus per-column stats.
+
+    One aggregate statement over regex-validated column names; top values
+    for a few text columns via grouped count queries. This is the grounding
+    data for the Business Insights Agent - nothing here is model-generated.
+    """
+    table = _assert_gold_table(gold_table)
+    cols = list_columns(w, table)
+    numeric = [c["column_name"] for c in cols if c["data_type"].upper() in NUMERIC_TYPES][:MAX_STAT_COLUMNS]
+    text = [c["column_name"] for c in cols if c["data_type"].upper() in TEXT_TYPES][:MAX_STAT_COLUMNS]
+    measures = ["COUNT(*) AS row_count"]
+    for c in numeric:
+        for fn in ("COUNT", "COUNT DISTINCT", "MIN", "MAX", "AVG", "SUM"):
+            if fn == "COUNT DISTINCT":
+                expr = "COUNT(DISTINCT " + c + ")"
+            else:
+                expr = fn + "(" + c + ")"
+            measures.append(expr + " AS " + fn.replace(" ", "") + "_" + c)
+    for c in text:
+        measures.append("COUNT(DISTINCT " + c + ") AS distinct_" + c)
+    resp = _run_sql(w, _warehouse_id(w), "SELECT " + ", ".join(measures) + " FROM " + table)
+    row = _rows(resp)[0]
+    stats: dict[str, Any] = {
+        "table": table,
+        "row_count": int(float(row.get("row_count") or 0)),
+        "columns": {},
+    }
+    for c in cols:
+        info: dict[str, Any] = {"type": c["data_type"]}
+        if c["column_name"] in numeric or c["column_name"] in text:
+            info["distinct"] = int(float(row.get("distinct_" + c["column_name"])
+                                          or row.get("COUNTDISTINCT_" + c["column_name"]) or 0))
+        if c["column_name"] in numeric:
+            for fn in ("COUNT", "MIN", "MAX", "AVG", "SUM"):
+                val = row.get(fn + "_" + c["column_name"])
+                if val is not None:
+                    info[fn.lower()] = val
+        stats["columns"][c["column_name"]] = info
+    for c in text[:3]:
+        try:
+            tv = _run_sql(
+                w, _warehouse_id(w),
+                "SELECT " + c + " AS value, COUNT(*) AS cnt FROM " + table
+                + " GROUP BY " + c + " ORDER BY cnt DESC NULLS LAST LIMIT 5",
+            )
+            stats["columns"][c]["top_values"] = [
+                {"value": str(r["value"]), "count": int(float(r["cnt"]))} for r in _rows(tv)
+            ]
+        except Exception:  # noqa: BLE001 - top values are best-effort
+            continue
+    return stats
+
+
 def new_dashboard_config(gold_table: str, charts: list[dict[str, Any]]) -> dict[str, Any]:
     """Validate a whole dashboard (list of charts) against one Gold table."""
     table = _assert_gold_table(gold_table)
