@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import re
 import time
+import xml.etree.ElementTree as ET
+import zipfile
 from typing import Any
 
 from databricks.sdk.service.sql import StatementParameterListItem
@@ -24,6 +27,7 @@ METADATA_TABLE = f"{CATALOG}.{SCHEMA}.ingestion_metadata"
 
 MAX_FILE_BYTES = 100 * 1024 * 1024  # 100 MB MVP cap
 PREVIEW_ROWS = 5
+FILE_FORMATS = ("csv", "tsv", "xlsx", "json", "jsonl", "txt", "api")
 
 _SAFE_COMPONENT = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -96,6 +100,208 @@ def validate_csv(data: bytes, file_name: str) -> dict[str, Any]:
             "ok": True,
         }
     )
+    return report
+
+
+_XLSX_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+
+
+def _xlsx_col_index(cell_ref: str) -> int:
+    letters = "".join(ch for ch in cell_ref if ch.isalpha())
+    idx = 0
+    for ch in letters:
+        idx = idx * 26 + (ord(ch.upper()) - 64)
+    return idx - 1
+
+
+def parse_xlsx_rows(data: bytes) -> list[dict[str, str]]:
+    """Parse the first worksheet of an .xlsx workbook with stdlib only.
+
+    An .xlsx file is a zip of XML: shared strings + one worksheet. Rows come
+    back as dicts keyed by the header row, all values as strings — type
+    inference happens in the Silver job. Works everywhere (app, job,
+    scratch) because it needs no Excel library.
+    """
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        shared: list[str] = []
+        if "xl/sharedStrings.xml" in z.namelist():
+            sroot = ET.fromstring(z.read("xl/sharedStrings.xml"))
+            for si in sroot.findall(_XLSX_NS + "si"):
+                shared.append(
+                    "".join(t.text or "" for t in si.iter(_XLSX_NS + "t"))
+                )
+        sheet_name = next(
+            n for n in z.namelist()
+            if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")
+        )
+        root = ET.fromstring(z.read(sheet_name))
+        grid: list[dict[int, str]] = []
+        for row in root.iter(_XLSX_NS + "row"):
+            cells: dict[int, str] = {}
+            for c in row.findall(_XLSX_NS + "c"):
+                idx = _xlsx_col_index(c.get("r", "A1"))
+                ctype = c.get("t", "n")
+                v = c.find(_XLSX_NS + "v")
+                if ctype == "inlineStr":
+                    is_el = c.find(_XLSX_NS + "is")
+                    val = (
+                        "".join(t.text or "" for t in is_el.iter(_XLSX_NS + "t"))
+                        if is_el is not None else ""
+                    )
+                elif ctype == "s":
+                    val = shared[int(v.text)] if v is not None and v.text else ""
+                else:
+                    val = v.text if v is not None and v.text is not None else ""
+                cells[idx] = val
+            grid.append(cells)
+    if not grid:
+        return []
+    width = max(max(r) for r in grid if r) + 1
+    header = [grid[0].get(i, f"col{i + 1}") for i in range(width)]
+    return [
+        {header[i]: r.get(i, "") for i in range(width)} for r in grid[1:]
+    ]
+
+
+def _sniff_structured_text(data: bytes) -> str | None:
+    """Return a delimiter if a .txt file looks like a delimited table."""
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return None
+    lines = [l for l in text.splitlines() if l.strip()][:10]
+    if len(lines) < 2:
+        return None
+    for delimiter in ("\t", "|", ";"):
+        counts = {line.count(delimiter) for line in lines}
+        if len(counts) == 1 and next(iter(counts)) >= 1:
+            return delimiter
+    return None
+
+
+def detect_format(file_name: str, data: bytes) -> str:
+    """Detect one of FILE_FORMATS from the extension (+ sniffing for .txt).
+
+    A .txt that looks like a consistent tab/pipe/semicolon table is treated
+    as tsv so Silver gets typed columns; free text stays txt (one row per
+    line).
+    """
+    lower = file_name.strip().lower()
+    if lower.endswith(".csv"):
+        return "csv"
+    if lower.endswith(".tsv"):
+        return "tsv"
+    if lower.endswith((".xlsx", ".xls")):
+        return "xlsx"
+    if lower.endswith((".jsonl", ".ndjson")):
+        return "jsonl"
+    if lower.endswith(".json"):
+        return "json"
+    if lower.endswith(".txt"):
+        return "tsv" if _sniff_structured_text(data) else "txt"
+    raise ValueError(
+        "Unsupported file type — use .csv, .tsv, .txt, .xlsx or .json/.jsonl"
+    )
+
+
+def validate_any(data: bytes, file_name: str) -> dict[str, Any]:
+    """Validate any supported format. Returns a report dict; never raises."""
+    report: dict[str, Any] = {
+        "file_name": file_name,
+        "size_bytes": len(data),
+        "ok": False,
+        "error": None,
+        "file_format": None,
+    }
+    if not data:
+        report["error"] = "File is empty."
+        return report
+    if len(data) > MAX_FILE_BYTES:
+        report["error"] = (
+            f"File is {len(data) / 1e6:.1f} MB; the cap is 100 MB."
+        )
+        return report
+    try:
+        fmt = detect_format(file_name, data)
+    except ValueError as exc:
+        report["error"] = str(exc)
+        return report
+    report["file_format"] = fmt
+
+    if fmt in ("csv", "tsv"):
+        inner = validate_csv(data, file_name)  # sniffs , ; \t | delimiters
+        if not inner["ok"]:
+            report["error"] = inner["error"]
+            return report
+        report.update(
+            {k: inner[k] for k in
+             ("delimiter", "headers", "n_columns", "n_rows", "ragged_rows", "preview")}
+        )
+        report["ok"] = True
+        return report
+
+    if fmt == "xlsx":
+        try:
+            rows = parse_xlsx_rows(data)
+        except Exception:  # noqa: BLE001 - any zip/xml failure is "bad file"
+            report["error"] = "Not a readable .xlsx workbook."
+            return report
+        if not rows:
+            report["error"] = "The workbook's first sheet has no data rows."
+            return report
+        headers = list(rows[0])
+        report.update(
+            {
+                "headers": headers,
+                "n_columns": len(headers),
+                "n_rows": len(rows),
+                "preview": [list(r.values()) for r in rows[:PREVIEW_ROWS]],
+            }
+        )
+        report["ok"] = True
+        return report
+
+    if fmt == "json":
+        try:
+            parsed = json.loads(data.decode("utf-8-sig"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            report["error"] = "Not valid JSON: " + str(exc)[:200]
+            return report
+        records = parsed if isinstance(parsed, list) else [parsed]
+        if not records:
+            report["error"] = "JSON contains no records."
+            return report
+        report["n_rows"] = len(records)
+        report["ok"] = True
+        return report
+
+    if fmt == "jsonl":
+        try:
+            lines = [
+                l for l in data.decode("utf-8-sig").splitlines() if l.strip()
+            ]
+            records = [json.loads(l) for l in lines]
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            report["error"] = "Not valid JSON Lines: " + str(exc)[:200]
+            return report
+        if not records:
+            report["error"] = "File has no JSON records."
+            return report
+        report["n_rows"] = len(records)
+        report["ok"] = True
+        return report
+
+    # txt: free text, one Silver row per non-empty line
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = data.decode("latin-1")
+    n_lines = len([l for l in text.splitlines() if l.strip()])
+    if not n_lines:
+        report["error"] = "Text file has no content."
+        return report
+    report["n_rows"] = n_lines
+    report["ok"] = True
     return report
 
 
@@ -191,11 +397,187 @@ def ingest_csv(
     return {**report, "volume_path": volume_path, "uploaded_by": uploaded_by}
 
 
+def ingest_file(
+    w: Any,
+    project: str,
+    file_name: str,
+    data: bytes,
+    uploaded_by: str | None = None,
+) -> dict[str, Any]:
+    """Validate + land any supported format in Bronze, write its audit row."""
+    report = validate_any(data, file_name)
+    if not report["ok"]:
+        raise ValueError(report["error"])
+    file_format = report["file_format"]
+
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    rel = f"{safe_name(project)}/{stamp}_{safe_name(file_name)}"
+    volume_path = f"{VOLUME_ROOT}/{rel}"
+    w.files.upload(file_path=volume_path, contents=io.BytesIO(data), overwrite=True)
+
+    if uploaded_by is None:
+        try:
+            uploaded_by = w.current_user.me().user_name
+        except Exception:
+            uploaded_by = "unknown"
+
+    statement = (
+        "INSERT INTO " + METADATA_TABLE + " "
+        "(ingested_at, project_name, file_name, volume_path, size_bytes, "
+        "uploaded_by, status, notes, file_format) VALUES (current_timestamp(), "
+        ":project, :file_name, :volume_path, :size_bytes, :uploaded_by, "
+        "'success', 'multi-format bronze landing', :file_format)"
+    )
+    parameters = [
+        _param("project", safe_name(project)),
+        _param("file_name", safe_name(file_name)),
+        _param("volume_path", volume_path),
+        _param("size_bytes", len(data), "INT"),
+        _param("uploaded_by", uploaded_by),
+        _param("file_format", file_format),
+    ]
+    _run_sql(w, get_warehouse_id(w), statement, parameters)
+
+    return {**report, "volume_path": volume_path, "uploaded_by": uploaded_by}
+
+
+_BLOCKED_HOSTS = re.compile(
+    r"^(localhost$|127\.|0\.|10\.|169\.254\.|192\.168\.|"
+    r"172\.(1[6-9]|2\d|3[01])\.|\[?::1\]?$)"
+)
+
+
+def fetch_api_response(
+    url: str,
+    headers: dict[str, str] | None = None,
+    params: dict[str, str] | None = None,
+    timeout_s: int = 30,
+) -> dict[str, Any]:
+    """Fetch a public HTTP(S) API response. Returns a report; never raises.
+
+    Same 100 MB cap as uploads; JSON is parsed when possible so "System
+    validates ... API responses" holds. A basic SSRF guard blocks loopback,
+    private and link-local targets — only public endpoints are allowed.
+    """
+    report: dict[str, Any] = {
+        "url": url, "ok": False, "error": None, "status_code": None,
+        "content_type": None, "is_json": False, "data": None, "size_bytes": 0,
+    }
+    if not isinstance(url, str) or not url.strip():
+        report["error"] = "API URL is required."
+        return report
+    url = url.strip()
+    if not url.lower().startswith(("http://", "https://")):
+        report["error"] = "URL must start with http:// or https://."
+        return report
+    from urllib.parse import urlparse
+
+    host = (urlparse(url).hostname or "").lower()
+    if (
+        not host
+        or _BLOCKED_HOSTS.match(host)
+        or host.endswith(".local")
+        or host.endswith(".internal")
+    ):
+        report["error"] = "Blocked host — only public API endpoints are allowed."
+        return report
+    try:
+        import requests
+
+        with requests.get(
+            url,
+            headers={**({"User-Agent": "DataPilotAI/1.0"}), **(headers or {})},
+            params=params or None,
+            timeout=timeout_s,
+            stream=True,
+        ) as resp:
+            report["status_code"] = resp.status_code
+            report["content_type"] = resp.headers.get("content-type", "")
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in resp.iter_content(chunk_size=65536):
+                total += len(chunk)
+                if total > MAX_FILE_BYTES:
+                    report["error"] = "Response exceeds the 100 MB cap."
+                    return report
+                chunks.append(chunk)
+        data = b"".join(chunks)
+        if report["status_code"] >= 400:
+            report["error"] = (
+                "API returned HTTP " + str(report["status_code"]) + "."
+            )
+            return report
+        if not data:
+            report["error"] = "API response is empty."
+            return report
+        report["data"] = data
+        report["size_bytes"] = len(data)
+        try:
+            json.loads(data.decode("utf-8-sig"))
+            report["is_json"] = True
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            report["is_json"] = False
+        report["ok"] = True
+        return report
+    except Exception as exc:  # noqa: BLE001 - network errors surface to the user
+        report["error"] = type(exc).__name__ + ": " + str(exc)[:300]
+        return report
+
+
+def land_api_response(
+    w: Any,
+    project: str,
+    source_name: str,
+    url: str,
+    data: bytes,
+    uploaded_by: str | None = None,
+) -> dict[str, Any]:
+    """Land a raw API response in Bronze and write its audit row."""
+    if not data:
+        raise ValueError("Nothing to land — the API response is empty.")
+    safe_source = safe_name(source_name or "response")
+    if not safe_source.endswith(".json"):
+        safe_source += ".json"
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    rel = f"{safe_name(project)}/{stamp}_api_{safe_source}"
+    volume_path = f"{VOLUME_ROOT}/{rel}"
+    w.files.upload(file_path=volume_path, contents=io.BytesIO(data), overwrite=True)
+
+    if uploaded_by is None:
+        try:
+            uploaded_by = w.current_user.me().user_name
+        except Exception:
+            uploaded_by = "unknown"
+
+    statement = (
+        "INSERT INTO " + METADATA_TABLE + " "
+        "(ingested_at, project_name, file_name, volume_path, size_bytes, "
+        "uploaded_by, status, notes, file_format) VALUES (current_timestamp(), "
+        ":project, :file_name, :volume_path, :size_bytes, :uploaded_by, "
+        "'success', :notes, 'api')"
+    )
+    parameters = [
+        _param("project", safe_name(project)),
+        _param("file_name", "api_" + safe_source),
+        _param("volume_path", volume_path),
+        _param("size_bytes", len(data), "INT"),
+        _param("uploaded_by", uploaded_by),
+        _param("notes", (url or "")[:500]),
+    ]
+    _run_sql(w, get_warehouse_id(w), statement, parameters)
+    return {
+        "volume_path": volume_path,
+        "size_bytes": len(data),
+        "file_format": "api",
+        "uploaded_by": uploaded_by,
+    }
+
+
 def fetch_history(w: Any, project: str, limit: int = 20) -> list[dict[str, Any]]:
     """Return the most recent ingestion audit rows for a project."""
     statement = (
         "SELECT ingested_at, file_name, volume_path, size_bytes, "
-        "uploaded_by, status FROM " + METADATA_TABLE + " "
+        "uploaded_by, status, file_format FROM " + METADATA_TABLE + " "
         "WHERE project_name = :project "
         "ORDER BY ingested_at DESC LIMIT " + str(int(limit))
     )

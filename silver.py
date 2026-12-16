@@ -43,9 +43,17 @@ def derive_silver_table(project: str, file_name: str) -> str:
     """Stable Silver table name for a project + uploaded file.
 
     Re-transforming the same uploaded file rebuilds the same table;
-    different files land in different tables.
+    different files land in different tables. Known extensions are stripped
+    so orders.xlsx and orders.csv map to the same stem.
     """
-    stem = _table_safe(re.sub(r"\.[Cc][Ss][Vv]$", "", file_name.strip()))
+    stem = _table_safe(
+        re.sub(
+            r"\.(csv|tsv|txt|xlsx|xls|json|jsonl|ndjson)$",
+            "",
+            file_name.strip(),
+            flags=re.IGNORECASE,
+        )
+    )
     table = (
         CATALOG
         + "."
@@ -61,7 +69,11 @@ def derive_silver_table(project: str, file_name: str) -> str:
 
 
 def run_silver_transform(
-    w: Any, project: str, volume_path: str, file_name: str
+    w: Any,
+    project: str,
+    volume_path: str,
+    file_name: str,
+    file_format: str = "csv",
 ) -> dict[str, Any]:
     """Trigger the PySpark Bronze→Silver job and wait for it to finish."""
     silver_table = derive_silver_table(project, file_name)
@@ -69,6 +81,7 @@ def run_silver_transform(
         "project": safe_name(project),
         "silver_table": silver_table,
         "volume_path": volume_path,
+        "file_format": (file_format or "csv").strip().lower(),
     }
     run = w.jobs.run_now(job_id=SILVER_JOB_ID, notebook_params=params)
     run_id = run.run_id

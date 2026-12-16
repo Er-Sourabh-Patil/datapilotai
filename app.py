@@ -120,7 +120,8 @@ under your explicit approval into analytics-ready **Gold** tables.
 | Cleaning plans & preview | 5 | ✅ done |
 | Approval & Gold publish | 6 | ✅ done |
 | AI agents (schema + transform) | 7 | ✅ done |
-| File/API ingestion & dashboards | 8–10 | ⏳ planned |
+| Multi-format + API ingestion | 8 | ✅ done |
+| Dashboards & insights | 9–10 | ⏳ planned |
 """
     )
 
@@ -134,7 +135,7 @@ under your explicit approval into analytics-ready **Gold** tables.
 
 
 def render_ingest() -> None:
-    st.title("📥 Ingest — land raw files in Bronze")
+    st.title("📥 Ingest — land raw data in Bronze")
     project = st.session_state.get("active_project")
     if not project:
         st.warning("Create or select a project in the sidebar first.")
@@ -146,52 +147,139 @@ def render_ingest() -> None:
         return
     st.markdown(f"Active project: **{safe_project}**")
     st.caption(
-        "Files are stored as original bytes in Unity Catalog volume "
-        "`workspace.datapilotai.bronze_raw` — validated first, timestamped on "
-        "landing, and never overwritten."
+        "Files and API responses are stored as original bytes in Unity Catalog "
+        "volume `workspace.datapilotai.bronze_raw` — validated first, timestamped "
+        "on landing, and never overwritten. Supported: CSV, TSV, TXT, Excel "
+        "(.xlsx) and JSON / JSON Lines."
     )
 
-    upload = st.file_uploader("CSV file", type=["csv"], accept_multiple_files=False)
-    if upload is None:
-        st.info("Choose a CSV file — it is validated before anything is stored.")
+    uploads = st.file_uploader(
+        "Files to ingest",
+        type=["csv", "tsv", "txt", "xlsx", "xls", "json", "jsonl", "ndjson"],
+        accept_multiple_files=True,
+    )
+    if not uploads:
+        st.info("Choose one or more files — each is validated before anything is stored.")
     else:
-        data = upload.getvalue()
-        report = bronze.validate_csv(data, upload.name)
-        if not report["ok"]:
-            st.error(f"Validation failed: {report['error']}")
-        else:
-            col1, col2, col3 = st.columns(3)
-            col1.metric("Data rows", f"{report['n_rows']:,}")
-            col2.metric("Columns", report["n_columns"])
-            col3.metric("Size", f"{report['size_bytes'] / 1024:.1f} KB")
-            st.caption(
-                f"Delimiter {report['delimiter']!r} · headers: "
-                f"{', '.join(map(str, report['headers']))}"
-            )
-            if report["ragged_rows"]:
-                st.warning(
-                    "Some rows have a different column count (kept as-is in "
-                    f"Bronze): lines {report['ragged_rows']}"
-                )
-            with st.expander("Preview (first 5 data rows)"):
-                st.table(report["preview"][1:])
-
-            if st.button("Land in Bronze", type="primary", use_container_width=True):
-                with st.spinner("Uploading original bytes and writing audit row…"):
-                    try:
-                        result = bronze.ingest_csv(
-                            get_client(), project, upload.name, data
-                        )
-                    except Exception as exc:  # noqa: BLE001 - surface to user
-                        st.error(f"Ingestion failed: {exc}")
-                    else:
-                        st.session_state["last_ingest"] = result
-                        st.rerun()
+        for upload in uploads:
+            data = upload.getvalue()
+            with st.expander(f"📄 {upload.name} ({len(data) / 1024:.1f} KB)", expanded=len(uploads) == 1):
+                try:
+                    fmt = bronze.detect_format(upload.name, data)
+                except ValueError as exc:
+                    st.error(str(exc))
+                    continue
+                report = bronze.validate_any(data, upload.name)
+                if not report["ok"]:
+                    st.error(f"Validation failed: {report['error']}")
+                    continue
+                st.success("Detected format: **" + fmt + "**")
+                col1, col2, col3 = st.columns(3)
+                col1.metric("Rows", f"{report.get('n_rows', 0):,}")
+                col2.metric("Columns", report.get("n_columns", "—"))
+                col3.metric("Size", f"{report['size_bytes'] / 1024:.1f} KB")
+                if report.get("delimiter"):
+                    st.caption("Delimiter " + repr(report["delimiter"]) + " · headers: "
+                               + ", ".join(map(str, report.get("headers", []))))
+                elif report.get("headers"):
+                    st.caption("Headers: " + ", ".join(map(str, report["headers"])))
+                if report.get("ragged_rows"):
+                    st.warning(
+                        "Some rows have a different column count (kept as-is in "
+                        f"Bronze): lines {report['ragged_rows']}"
+                    )
+                if report.get("preview"):
+                    with st.expander("Preview (first rows)"):
+                        st.table(report["preview"])
+                if st.button("Land in Bronze", key="land_" + upload.name,
+                             type="primary", use_container_width=True):
+                    with st.spinner("Uploading original bytes and writing audit row…"):
+                        try:
+                            result = bronze.ingest_file(
+                                get_client(), project, upload.name, data
+                            )
+                        except Exception as exc:  # noqa: BLE001 - surface to user
+                            st.error(f"Ingestion failed: {exc}")
+                        else:
+                            st.session_state["last_ingest"] = result
+                            st.rerun()
 
     last = st.session_state.get("last_ingest")
     if last:
-        st.success("Stored in Bronze ✅")
+        st.success("Stored in Bronze ✅ (" + str(last.get("file_format")) + ")")
         st.code(last["volume_path"], language="text")
+
+    st.divider()
+    st.subheader("API source ingestion")
+    st.caption(
+        "Fetch a public HTTP(S) API endpoint and land its raw response in Bronze "
+        "as JSON. The response is validated (JSON parsed when possible) and the "
+        "same 100 MB cap applies. Private/loopback hosts are blocked."
+    )
+    with st.form("api_ingest_form"):
+        api_url = st.text_input(
+            "API URL",
+            placeholder="https://api.example.com/v1/items?page=1",
+        )
+        col_h, col_p = st.columns(2)
+        api_headers = col_h.text_area(
+            "Headers (optional JSON, e.g. {\"Authorization\": \"Bearer …\"})",
+            height=80,
+        )
+        api_params = col_p.text_area(
+            "Query params (optional JSON, e.g. {\"page\": \"1\"})",
+            height=80,
+        )
+        api_name = st.text_input(
+            "Source name (used for the Bronze file name)",
+            placeholder="items_page1",
+        )
+        submitted = st.form_submit_button("Fetch & land in Bronze", type="primary")
+    if submitted:
+        headers = params = None
+        parse_error = None
+        if api_headers.strip():
+            try:
+                headers = json.loads(api_headers)
+                if not isinstance(headers, dict):
+                    parse_error = "Headers must be a JSON object."
+            except json.JSONDecodeError as exc:
+                parse_error = "Headers are not valid JSON: " + str(exc)
+        if not parse_error and api_params.strip():
+            try:
+                params = json.loads(api_params)
+                if not isinstance(params, dict):
+                    parse_error = "Query params must be a JSON object."
+            except json.JSONDecodeError as exc:
+                parse_error = "Query params are not valid JSON: " + str(exc)
+        if parse_error:
+            st.error(parse_error)
+        else:
+            with st.spinner("Fetching the API response…"):
+                fetched = bronze.fetch_api_response(api_url, headers, params)
+            if not fetched["ok"]:
+                st.error("API fetch failed: " + str(fetched["error"]))
+            else:
+                kind = "JSON" if fetched["is_json"] else fetched.get("content_type") or "raw"
+                st.info(
+                    "Fetched HTTP " + str(fetched["status_code"]) + " · " + str(kind)
+                    + " · " + f"{fetched['size_bytes'] / 1024:.1f} KB"
+                )
+                if not fetched["is_json"]:
+                    st.warning(
+                        "Response is not JSON — it will still be stored in Bronze, "
+                        "but the Silver transform expects JSON."
+                    )
+                with st.spinner("Landing the raw response in Bronze…"):
+                    try:
+                        landed = bronze.land_api_response(
+                            get_client(), project, api_name, api_url, fetched["data"]
+                        )
+                    except Exception as exc:  # noqa: BLE001 - surface to user
+                        st.error(f"Landing failed: {exc}")
+                    else:
+                        st.session_state["last_ingest"] = landed
+                        st.rerun()
 
     st.divider()
     st.subheader("Recent ingestions for this project")
@@ -251,7 +339,8 @@ def render_transform() -> None:
         with st.spinner("Running the PySpark job on serverless compute…"):
             try:
                 result = silver_layer.run_silver_transform(
-                    get_client(), project, chosen["volume_path"], chosen["file_name"]
+                    get_client(), project, chosen["volume_path"], chosen["file_name"],
+                    file_format=chosen.get("file_format") or "csv",
                 )
             except Exception as exc:  # noqa: BLE001 - surface to user
                 st.error(f"Could not run the transform job: {exc}")
