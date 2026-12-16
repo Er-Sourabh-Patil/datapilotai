@@ -13,6 +13,7 @@ import streamlit as st
 
 import agents as ai_agents
 import cleaning as cleaning_layer
+import dashboards as dashboard_layer
 import ingest as bronze
 import profile as profiler
 import silver as silver_layer
@@ -32,7 +33,7 @@ PAGES = {
     "Profile": ("🔍", "4", "render_profile"),
     "Clean & Approve": ("🧹", "5", "render_clean"),
     "AI Agents": ("🤖", "7", "render_agents"),
-    "Dashboards": ("📊", "9", "render_placeholder"),
+    "Dashboards": ("📊", "9", "render_dashboards"),
     "Insights": ("💡", "10", "render_placeholder"),
 }
 
@@ -121,7 +122,8 @@ under your explicit approval into analytics-ready **Gold** tables.
 | Approval & Gold publish | 6 | ✅ done |
 | AI agents (schema + transform) | 7 | ✅ done |
 | Multi-format + API ingestion | 8 | ✅ done |
-| Dashboards & insights | 9–10 | ⏳ planned |
+| Manual dashboards (Plotly) | 9 | ✅ done |
+| AI dashboards & insights | 10 | ⏳ planned |
 """
     )
 
@@ -879,6 +881,222 @@ def render_agents() -> None:
 
     show_agent_result("schema", "Schema agent suggestions")
     show_agent_result("transform", "Transformation agent suggestions")
+
+
+def render_dashboards() -> None:
+    st.title("📊 Dashboards — charts over approved Gold data")
+    st.caption(
+        "Pick a Gold dataset, configure charts (type, columns, aggregation, "
+        "filters), preview with Plotly and save the dashboard as a JSON "
+        "config you can reopen any time. Dashboards read **approved Gold "
+        "tables only** — nothing else is reachable from this page."
+    )
+    try:
+        import pandas as pd
+        import plotly.express as px
+    except ImportError as exc:
+        st.error("Plotly/pandas missing from the app environment: " + str(exc))
+        return
+    client = get_client()
+    project = st.session_state.get("active_project")
+    if not project:
+        st.warning("Create or select a project in the sidebar first.")
+        return
+    try:
+        gold_tables = dashboard_layer.list_gold_tables(client)
+    except Exception as exc:  # noqa: BLE001 - surface to user
+        st.error(f"Could not reach the SQL warehouse: {exc}")
+        return
+    if not gold_tables:
+        st.info("No Gold tables yet — approve and publish a cleaning plan first.")
+        return
+
+    build_tab, saved_tab = st.tabs(["🛠️ Build & preview", "📁 Saved dashboards"])
+
+    with build_tab:
+        chosen_idx = 0
+        wanted = st.session_state.get("dash_gold")
+        if wanted in gold_tables:
+            chosen_idx = gold_tables.index(wanted)
+        gold_table = st.selectbox("Gold dataset", gold_tables, index=chosen_idx)
+        st.session_state["dash_gold"] = gold_table
+        try:
+            cols = dashboard_layer.list_columns(client, gold_table)
+        except Exception as exc:  # noqa: BLE001 - surface to user
+            st.error(f"Could not read columns: {exc}")
+            return
+        col_names = [c["column_name"] for c in cols]
+        col_types = {c["column_name"]: c["data_type"] for c in cols}
+        st.caption("Columns: " + " · ".join(
+            f"{n} ({col_types[n]})" for n in col_names
+        ))
+
+        with st.form("chart_builder"):
+            st.markdown("**New chart**")
+            c1, c2, c3 = st.columns(3)
+            chart_type = c1.selectbox("Chart type", list(dashboard_layer.CHART_TYPES))
+            x_col = c2.selectbox("X / category column", col_names)
+            y_col = c3.selectbox("Y / value column", ["—"] + col_names)
+            c4, c5 = st.columns(2)
+            agg = c4.selectbox(
+                "Aggregation",
+                ["count", "sum", "avg", "min", "max", "count distinct", "(none — raw rows)"],
+            )
+            limit = c5.number_input("Max rows", 10, 10000, 500)
+            chart_title = st.text_input("Chart title (optional)")
+            st.markdown("**Filters** (optional — tick to enable)")
+            filter_slots = []
+            for i in range(3):
+                fc1, fc2, fc3, fc4 = st.columns([1, 2, 1, 2])
+                enabled = fc1.checkbox("", key="flt_en_" + str(i), label_visibility="collapsed")
+                fcol = fc2.selectbox("column", ["—"] + col_names, key="flt_col_" + str(i), label_visibility="collapsed")
+                fop = fc3.selectbox("op", list(dashboard_layer.FILTER_OPS), key="flt_op_" + str(i), label_visibility="collapsed")
+                fval = fc4.text_input("value", key="flt_val_" + str(i), label_visibility="collapsed")
+                if enabled:
+                    filter_slots.append({"column": fcol, "op": fop, "value": fval})
+            added = st.form_submit_button("➕ Add chart to dashboard", type="primary")
+        if added:
+            chart_cfg = {
+                "chart": chart_type,
+                "x": x_col,
+                "y": None if y_col == "—" else y_col,
+                "agg": "" if agg.startswith("(none") else agg,
+                "limit": int(limit),
+                "filters": filter_slots,
+                "title": chart_title,
+            }
+            try:
+                normalized = dashboard_layer.validate_chart(chart_cfg)
+            except ValueError as exc:
+                st.error(str(exc))
+            else:
+                charts = st.session_state.get("dash_charts", [])
+                if st.session_state.get("dash_gold_prev") not in (None, gold_table):
+                    charts = []
+                charts.append(normalized)
+                st.session_state["dash_charts"] = charts
+                st.session_state["dash_gold_prev"] = gold_table
+                st.rerun()
+
+        charts = st.session_state.get("dash_charts", [])
+        if not charts:
+            st.info("No charts yet — configure one above and add it.")
+        else:
+            st.markdown(f"**Dashboard draft** — {len(charts)} chart(s) over `{gold_table}`")
+            for i, cfg in enumerate(charts):
+                head = cfg.get("title") or (cfg["agg"] + " by " + cfg["x"] if cfg["agg"] else cfg["x"])
+                with st.expander(f"{i + 1}. {head} ({cfg['chart']})"):
+                    try:
+                        chart_sql = dashboard_layer.build_chart_sql(cfg, gold_table)[0]
+                    except ValueError as exc:
+                        chart_sql = "(re-add this chart — it does not match the selected Gold table: " + str(exc) + ")"
+                    st.caption("```sql\n" + chart_sql + "\n```")
+                    r1, r2 = st.columns([1, 5])
+                    if r1.button("🗑️ Remove", key="rm_chart_" + str(i)):
+                        charts.pop(i)
+                        st.session_state["dash_charts"] = charts
+                        st.rerun()
+
+            if st.button("▶️ Preview all charts", type="primary", use_container_width=True):
+                st.session_state["dash_preview"] = True
+            if st.session_state.get("dash_preview"):
+                ok_all = True
+                for i, cfg in enumerate(charts):
+                    head = cfg.get("title") or (cfg["agg"] + " by " + cfg["x"] if cfg["agg"] else cfg["x"])
+                    st.markdown("**" + head + "**")
+                    try:
+                        result = dashboard_layer.run_chart_query(client, cfg, gold_table)
+                    except Exception as exc:  # noqa: BLE001 - surface to user
+                        st.error("Chart " + str(i + 1) + " failed: " + str(exc))
+                        ok_all = False
+                        continue
+                    df = pd.DataFrame(result["rows"])
+                    if df.empty:
+                        st.warning("No rows returned for this chart.")
+                        continue
+                    if cfg["agg"]:
+                        ycol = next(c for c in df.columns if c != cfg["x"])
+                        df[ycol] = pd.to_numeric(df[ycol], errors="coerce")
+                        df[cfg["x"]] = df[cfg["x"]].astype(str)
+                        if cfg["chart"] == "bar":
+                            fig = px.bar(df, x=cfg["x"], y=ycol)
+                        elif cfg["chart"] == "line":
+                            fig = px.line(df, x=cfg["x"], y=ycol, markers=True)
+                        elif cfg["chart"] == "area":
+                            fig = px.area(df, x=cfg["x"], y=ycol)
+                        elif cfg["chart"] == "pie":
+                            fig = px.pie(df, names=cfg["x"], values=ycol)
+                        else:
+                            fig = px.bar(df, x=cfg["x"], y=ycol)
+                        st.plotly_chart(fig, use_container_width=True, key="pv_" + str(i))
+                    elif cfg["chart"] == "scatter" and cfg["y"]:
+                        df[cfg["y"]] = pd.to_numeric(df[cfg["y"]], errors="coerce")
+                        st.plotly_chart(
+                            px.scatter(df, x=cfg["x"], y=cfg["y"]),
+                            use_container_width=True, key="pv_" + str(i),
+                        )
+                    else:
+                        st.dataframe(df, use_container_width=True)
+                if ok_all:
+                    st.success("Preview OK — save the dashboard below.")
+
+            st.divider()
+            dash_title = st.text_input("Dashboard title", placeholder="Sales overview")
+            if st.button("💾 Save dashboard", type="primary", use_container_width=True):
+                if not dash_title.strip():
+                    st.error("Give the dashboard a title first.")
+                else:
+                    with st.spinner("Saving dashboard config…"):
+                        try:
+                            saved = dashboard_layer.save_dashboard(
+                                client, project, gold_table, dash_title.strip(), charts
+                            )
+                        except Exception as exc:  # noqa: BLE001 - surface to user
+                            st.error(f"Could not save: {exc}")
+                            st.warning(
+                                "If this is a permission error, the app service "
+                                "principal needs MODIFY on `workspace.datapilotai.dashboards_metadata`."
+                            )
+                        else:
+                            st.session_state["dash_charts"] = []
+                            st.session_state["dash_preview"] = False
+                            st.success(
+                                "Saved ✅ Dashboard **" + saved["dashboard_id"] + "** — open it in Saved dashboards."
+                            )
+
+    with saved_tab:
+        try:
+            saved_list = dashboard_layer.fetch_dashboards(client, project)
+        except Exception as exc:  # noqa: BLE001 - surface to user
+            st.warning(f"Could not load saved dashboards: {exc}")
+            return
+        if not saved_list:
+            st.info("No saved dashboards for this project yet.")
+            return
+        for d in saved_list:
+            with st.expander(
+                "📊 " + str(d["title"]) + " — " + str(d["gold_table"])
+                + " (" + str(d.get("created_at", ""))[:19] + ")"
+            ):
+                st.caption(
+                    "id " + str(d["dashboard_id"]) + " · by " + str(d.get("created_by", ""))
+                    + " · " + str(len((d.get("config") or {}).get("charts", []))) + " chart(s)"
+                )
+                dc1, dc2 = st.columns(2)
+                if dc1.button("📂 Open in builder", key="open_dash_" + d["dashboard_id"]):
+                    cfg = d.get("config") or {}
+                    st.session_state["dash_charts"] = cfg.get("charts", [])
+                    st.session_state["dash_gold"] = d["gold_table"]
+                    st.session_state["dash_gold_prev"] = d["gold_table"]
+                    st.session_state["dash_preview"] = False
+                    st.rerun()
+                if dc2.button("🗑️ Delete", key="del_dash_" + d["dashboard_id"]):
+                    try:
+                        dashboard_layer.delete_dashboard(client, d["dashboard_id"])
+                    except Exception as exc:  # noqa: BLE001 - surface to user
+                        st.error(f"Delete failed: {exc}")
+                    else:
+                        st.rerun()
 
 
 def render_placeholder(label: str) -> None:
