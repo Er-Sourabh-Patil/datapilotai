@@ -11,6 +11,7 @@ import json
 
 import streamlit as st
 
+import agents as ai_agents
 import cleaning as cleaning_layer
 import ingest as bronze
 import profile as profiler
@@ -30,6 +31,7 @@ PAGES = {
     "Transform": ("⚙️", "3", "render_transform"),
     "Profile": ("🔍", "4", "render_profile"),
     "Clean & Approve": ("🧹", "5", "render_clean"),
+    "AI Agents": ("🤖", "7", "render_agents"),
     "Dashboards": ("📊", "9", "render_placeholder"),
     "Insights": ("💡", "10", "render_placeholder"),
 }
@@ -117,7 +119,8 @@ under your explicit approval into analytics-ready **Gold** tables.
 | Data profiling | 4 | ✅ done |
 | Cleaning plans & preview | 5 | ✅ done |
 | Approval & Gold publish | 6 | ✅ done |
-| Agents & dashboards | 7–10 | ⏳ planned |
+| AI agents (schema + transform) | 7 | ✅ done |
+| File/API ingestion & dashboards | 8–10 | ⏳ planned |
 """
     )
 
@@ -625,6 +628,110 @@ def render_clean() -> None:
         st.dataframe(pubs, use_container_width=True, hide_index=True)
     else:
         st.info("No Gold tables published yet for this project.")
+
+
+def render_agents() -> None:
+    st.title("🤖 AI Agents — suggestions you approve")
+    project = st.session_state.get("active_project")
+    if not project:
+        st.warning("Create or select a project in the sidebar first.")
+        return
+    project = bronze.safe_name(project)
+    st.markdown(f"Active project: **{project}**")
+    st.caption(
+        "The agents read this table's profile and ask the " + ai_agents.AGENT_ENDPOINT
+        + " model serving endpoint for typed cleaning operations. Every suggestion is "
+        "re-validated against the same strict plan rules as manual operations — "
+        "AI only suggests, you decide. Added suggestions land in Clean & Approve."
+    )
+
+    try:
+        tables = silver_layer.list_silver_tables(get_client(), project)
+    except Exception as exc:  # noqa: BLE001
+        st.warning(f"Could not load Silver tables: {exc}")
+        return
+    if not tables:
+        st.info("No Silver tables yet — run a transform first.")
+        return
+    latest: dict[str, dict] = {}
+    for row in tables:
+        latest.setdefault(row["silver_table"], row)
+    table_name = st.selectbox("Silver table to review", list(latest))
+
+    profile_data = None
+    try:
+        profile_data = profiler.fetch_latest_profile(get_client(), table_name)
+    except Exception:  # noqa: BLE001
+        pass
+    if profile_data:
+        columns = [c["name"] for c in profile_data["columns"]]
+        st.caption("Using the latest profile snapshot (" + str(profile_data.get("n_rows", "?"))
+                   + " rows, " + str(len(columns)) + " columns).")
+    else:
+        st.warning("No profile snapshot yet — agents will work from the schema only. Run the Profile page for richer suggestions.")
+        try:
+            described = profiler.describe_table(get_client(), table_name)
+        except Exception as exc:  # noqa: BLE001
+            st.warning(f"Could not read columns: {exc}")
+            return
+        columns = [c["name"] for c in described]
+        profile_data = {"n_rows": None, "n_columns": len(columns), "columns": described}
+
+    if "agent_results" not in st.session_state:
+        st.session_state["agent_results"] = {}
+    results = st.session_state["agent_results"]
+    if results.get("table") != table_name:
+        results["table"] = table_name
+        results["schema"] = None
+        results["transform"] = None
+
+    col1, col2 = st.columns(2)
+    if col1.button("Run schema agent", use_container_width=True):
+        try:
+            with st.spinner("Asking the schema agent…"):
+                results["schema"] = ai_agents.schema_agent(get_client(), profile_data, columns)
+        except Exception as exc:  # noqa: BLE001
+            st.error(f"Schema agent failed: {exc}")
+    if col2.button("Run transformation agent", use_container_width=True):
+        try:
+            with st.spinner("Asking the transformation agent…"):
+                results["transform"] = ai_agents.transformation_agent(get_client(), profile_data, columns)
+        except Exception as exc:  # noqa: BLE001
+            st.error(f"Transformation agent failed: {exc}")
+
+    def show_agent_result(key: str, title: str) -> None:
+        result = results.get(key)
+        if not result:
+            return
+        st.subheader(title)
+        suggestions = result.get("suggestions") or []
+        if suggestions:
+            for i, s in enumerate(suggestions):
+                op = {k: v for k, v in s.items() if k != "reason"}
+                detail = json.dumps({k: v for k, v in op.items() if k != "op"})
+                label = cleaning_layer.OP_LABELS.get(op["op"], op["op"])
+                col_a, col_b = st.columns([6, 2])
+                col_a.markdown(f"**{i + 1}. {label}** — `{detail}`  \n_{s.get('reason', '')}_")
+                if col_b.button("➕ Add to plan", key=key + "_" + str(i), use_container_width=True):
+                    ops = st.session_state.get("clean_ops", [])
+                    if st.session_state.get("clean_table") != table_name:
+                        ops = []
+                        st.session_state["clean_table"] = table_name
+                    if op not in ops:
+                        ops.append(op)
+                    st.session_state["clean_ops"] = ops
+                    st.success("Added to the cleaning plan — open Clean & Approve to preview and approve.")
+                    st.rerun()
+        else:
+            st.info("No suggestions — the model found nothing to fix.")
+        if result.get("rejected"):
+            with st.expander("Rejected by validation (" + str(len(result["rejected"])) + ")"):
+                st.dataframe(result["rejected"], use_container_width=True)
+        with st.expander("Raw model reply"):
+            st.code(result.get("raw") or "", language="text")
+
+    show_agent_result("schema", "Schema agent suggestions")
+    show_agent_result("transform", "Transformation agent suggestions")
 
 
 def render_placeholder(label: str) -> None:
