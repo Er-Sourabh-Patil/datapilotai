@@ -221,9 +221,23 @@ def render_ingest() -> None:
             "API URL",
             placeholder="https://api.example.com/v1/items?page=1",
         )
+        col_k, col_s = st.columns([3, 2])
+        api_key = col_k.text_input(
+            "API key (optional — masked, never stored or logged)",
+            type="password",
+            help="Sent only as a request header on the fetch. It is not written "
+            "to Bronze metadata, notes, or any audit table.",
+        )
+        auth_style = col_s.selectbox(
+            "Send key as",
+            ["X-API-Key header (OpenAQ, PurpleAir…)",
+             "Authorization: Bearer",
+             "Authorization: ApiKey",
+             "x-api-key header (lowercase)"],
+        )
         col_h, col_p = st.columns(2)
         api_headers = col_h.text_area(
-            "Headers (optional JSON, e.g. {\"Authorization\": \"Bearer …\"})",
+            "Extra headers (optional JSON, e.g. {\"Accept\": \"application/json\"})",
             height=80,
         )
         api_params = col_p.text_area(
@@ -238,6 +252,16 @@ def render_ingest() -> None:
     if submitted:
         headers = params = None
         parse_error = None
+        if api_key.strip():
+            key = api_key.strip()
+            if auth_style.startswith("X-API-Key"):
+                headers = {"X-API-Key": key}
+            elif auth_style.startswith("x-api-key"):
+                headers = {"x-api-key": key}
+            elif auth_style.endswith("Bearer"):
+                headers = {"Authorization": "Bearer " + key}
+            else:
+                headers = {"Authorization": "ApiKey " + key}
         if api_headers.strip():
             try:
                 headers = json.loads(api_headers)
