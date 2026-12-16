@@ -4,10 +4,14 @@ Phase 1: Streamlit shell with home page and project navigation.
 Phase 2: CSV upload, validation and Bronze landing in a Unity Catalog Volume.
 Phase 3: PySpark Bronze → Silver transforms via a serverless job.
 Phase 4: Silver data profiling with saved snapshots for cleaning suggestions.
+Phase 5: typed JSON cleaning plans — build, validate and preview without writing data.
 """
+
+import json
 
 import streamlit as st
 
+import cleaning as cleaning_layer
 import ingest as bronze
 import profile as profiler
 import silver as silver_layer
@@ -25,7 +29,7 @@ PAGES = {
     "Ingest": ("📥", "2", "render_ingest"),
     "Transform": ("⚙️", "3", "render_transform"),
     "Profile": ("🔍", "4", "render_profile"),
-    "Clean & Approve": ("🧹", "5", "render_placeholder"),
+    "Clean & Approve": ("🧹", "5", "render_clean"),
     "Dashboards": ("📊", "9", "render_placeholder"),
     "Insights": ("💡", "10", "render_placeholder"),
 }
@@ -111,7 +115,8 @@ under your explicit approval into analytics-ready **Gold** tables.
 | Upload to Bronze Volume | 2 | ✅ done |
 | PySpark Bronze → Silver | 3 | ✅ done |
 | Data profiling | 4 | ✅ done |
-| Cleaning GUI & approval | 5–6 | ⏳ next |
+| Cleaning plans & preview | 5 | ✅ done |
+| Approval & Gold publish | 6 | ⏳ next |
 | Agents & dashboards | 7–10 | ⏳ planned |
 """
     )
@@ -356,6 +361,174 @@ def render_profile() -> None:
         st.dataframe(snapshots, use_container_width=True, hide_index=True)
     else:
         st.info("No snapshot yet for this table — run the profile above.")
+
+
+def render_clean() -> None:
+    st.title("🧹 Clean & Approve — build a typed cleaning plan")
+    project = st.session_state.get("active_project")
+    if not project:
+        st.warning("Create or select a project in the sidebar first.")
+        return
+    project = bronze.safe_name(project)
+    st.markdown(f"Active project: **{project}**")
+    st.caption(
+        "Build a cleaning plan as a validated JSON document. Previewing runs "
+        "the plan in the serverless cleaner job WITHOUT writing any data — it "
+        "only reports row counts per operation. Approval and Gold publish "
+        "follow in Phase 6."
+    )
+
+    try:
+        tables = silver_layer.list_silver_tables(get_client(), project)
+    except Exception as exc:  # noqa: BLE001
+        st.warning(f"Could not load Silver tables: {exc}")
+        return
+    if not tables:
+        st.info("No Silver tables yet — run a transform first.")
+        return
+    latest: dict[str, dict] = {}
+    for row in tables:
+        latest.setdefault(row["silver_table"], row)
+    table_name = st.selectbox("Silver table to clean", list(latest))
+
+    # current columns come from the latest profile, else from the table itself
+    profile_data = None
+    try:
+        profile_data = profiler.fetch_latest_profile(get_client(), table_name)
+    except Exception:  # noqa: BLE001 - profiling is optional for planning
+        pass
+    if profile_data:
+        columns = [c["name"] for c in profile_data["columns"]]
+    else:
+        try:
+            columns = [c["name"] for c in profiler.describe_table(get_client(), table_name)]
+        except Exception as exc:  # noqa: BLE001
+            st.warning(f"Could not read columns: {exc}")
+            return
+
+    ops: list[dict] = st.session_state.get("clean_ops", [])
+    if st.session_state.get("clean_table") != table_name:
+        ops = []
+        st.session_state["clean_table"] = table_name
+        st.session_state["clean_ops"] = ops
+
+    # --- suggestions from the profile -----------------------------------
+    if profile_data:
+        suggestions = cleaning_layer.suggest_operations(profile_data)
+        if suggestions:
+            st.subheader("Suggestions from your profile")
+            st.dataframe(
+                [{"operation": s["op"], "columns": ", ".join(s["columns"]), "why": s["reason"]}
+                 for s in suggestions],
+                use_container_width=True, hide_index=True,
+            )
+            if st.button("Add all suggestions", use_container_width=True):
+                existing = [tuple(sorted(o.items())) for o in ops]
+                for s in suggestions:
+                    entry = {k: v for k, v in s.items() if k != "reason"}
+                    if tuple(sorted(entry.items())) not in existing:
+                        ops.append(entry)
+                st.session_state["clean_ops"] = ops
+                st.rerun()
+
+    # --- operation editor -------------------------------------------------
+    st.subheader("Operations")
+    with st.form("add_op_form", border=True):
+        kind = st.selectbox("Operation", list(cleaning_layer.OP_LABELS),
+                           format_func=lambda k: cleaning_layer.OP_LABELS[k])
+        new_op: dict = {"op": kind}
+        if kind in ("drop_nulls", "trim_strings", "drop_columns"):
+            new_op["columns"] = st.multiselect("Columns", columns)
+        elif kind == "drop_duplicates":
+            chosen = st.multiselect("Columns (empty = all columns)", columns)
+            if chosen:
+                new_op["columns"] = chosen
+        elif kind == "cast_column":
+            new_op["column"] = st.selectbox("Column", columns)
+            new_op["to_type"] = st.selectbox("New type", sorted(cleaning_layer.CAST_TYPES))
+        elif kind == "rename_column":
+            new_op["from"] = st.selectbox("Column", columns)
+            new_op["to"] = st.text_input("New name (lowercase snake_case)")
+        elif kind == "fill_nulls":
+            new_op["column"] = st.selectbox("Column", columns)
+            new_op["value"] = st.text_input("Fill value (text)")
+        if st.form_submit_button("Add operation", type="primary"):
+            ops.append(new_op)
+            st.session_state["clean_ops"] = ops
+            st.rerun()
+
+    for i, op in enumerate(ops):
+        detail = {k: v for k, v in op.items() if k != "op"}
+        col_a, col_b = st.columns([6, 1])
+        col_a.markdown(f"**{i + 1}. {cleaning_layer.OP_LABELS[op['op']]}** — `{detail}`")
+        if col_b.button("✕", key="rm" + str(i)):
+            ops.pop(i)
+            st.session_state["clean_ops"] = ops
+            st.rerun()
+
+    plan = cleaning_layer.new_plan(project, table_name, ops)
+    st.caption("Plan JSON")
+    st.code(json.dumps(plan, indent=2), language="json")
+
+    # --- validate + preview ----------------------------------------------
+    col1, col2 = st.columns(2)
+    if col1.button("Validate & preview", type="primary", use_container_width=True):
+        errors = cleaning_layer.validate_plan(plan, columns)
+        if errors:
+            st.session_state["clean_preview"] = None
+            st.error("Plan invalid: " + " | ".join(errors))
+        else:
+            try:
+                with st.spinner("Running preview job (no data is written)…"):
+                    result = cleaning_layer.run_cleaner(get_client(), plan, "preview")
+            except Exception as exc:  # noqa: BLE001
+                st.session_state["clean_preview"] = None
+                st.error(f"Preview failed: {exc}")
+            else:
+                st.session_state["clean_preview"] = result
+                st.rerun()
+    if col2.button("Save plan as draft", use_container_width=True):
+        errors = cleaning_layer.validate_plan(plan, columns)
+        if errors:
+            st.error("Plan invalid: " + " | ".join(errors))
+        else:
+            try:
+                plan_id = cleaning_layer.save_plan(get_client(), plan)
+            except Exception as exc:  # noqa: BLE001
+                st.error(f"Could not save plan: {exc}")
+            else:
+                st.success(f"Draft saved: {plan_id}")
+
+    preview = st.session_state.get("clean_preview")
+    if preview:
+        if preview.get("state") != "SUCCESS":
+            st.error("Preview job failed: " + str(preview.get("message")))
+        else:
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Rows before", f"{preview['before_rows']:,}")
+            c2.metric("Rows after", f"{preview['after_rows']:,}")
+            c3.metric("Rows changed", f"{preview['before_rows'] - preview['after_rows']:,}")
+            if preview.get("ops"):
+                st.dataframe(
+                    [{"operation": e["op"]["op"], "detail": json.dumps(
+                        {k: v for k, v in e["op"].items() if k != "op"}),
+                      "rows before": e["rows_in"], "rows after": e["rows_out"]}
+                     for e in preview["ops"]],
+                    use_container_width=True, hide_index=True,
+                )
+            st.info("Nothing was written — approving this plan publishes the Gold table (Phase 6).")
+
+    st.divider()
+    st.subheader("Saved cleaning plans")
+    try:
+        plans = cleaning_layer.fetch_plans(get_client(), project)
+    except Exception as exc:  # noqa: BLE001
+        st.warning(f"Could not load plans: {exc}")
+        return
+    if plans:
+        st.dataframe(plans, use_container_width=True, hide_index=True)
+    else:
+        st.info("No saved plans yet for this project.")
 
 
 def render_placeholder(label: str) -> None:
