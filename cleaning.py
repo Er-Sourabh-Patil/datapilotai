@@ -17,6 +17,7 @@ import time
 import uuid
 from typing import Any
 
+import ast as _ast
 from databricks.sdk.service.sql import StatementParameterListItem
 
 from ingest import (
@@ -48,7 +49,15 @@ OP_LABELS = {
     "trim_strings": "Trim whitespace",
     "fill_nulls": "Fill nulls with a value",
     "drop_columns": "Drop columns",
+    "custom_code": "Custom transformation (PySpark)",
 }
+CUSTOM_CODE_MAX_CHARS = 10000
+CUSTOM_CODE_TEMPLATE = '''def transform(df):
+    """df is a PySpark DataFrame — return the transformed DataFrame."""
+    from pyspark.sql import functions as F
+
+    return df  # replace with your transformation'''
+DIFF_SAMPLE_ROWS = 50
 
 _IDENT = re.compile(r"^[a-z_][a-z0-9_]*$")
 
@@ -106,6 +115,22 @@ def suggest_operations(profile: dict[str, Any] | None) -> list[dict[str, Any]]:
             "reason": "leading/trailing spaces in " + ", ".join(text_cols_with_nulls),
         })
     return suggestions
+
+
+def validate_custom_code(code: str) -> list[str]:
+    """Validate a custom PySpark transformation snippet."""
+    if not isinstance(code, str) or not code.strip():
+        return ["custom code is empty"]
+    if len(code) > CUSTOM_CODE_MAX_CHARS:
+        return ["custom code too long (max " + str(CUSTOM_CODE_MAX_CHARS) + " chars)"]
+    try:
+        tree = _ast.parse(code)
+    except SyntaxError as exc:
+        return ["syntax error: " + str(exc)]
+    funcs = [n.name for n in _ast.walk(tree) if isinstance(n, _ast.FunctionDef)]
+    if "transform" not in funcs:
+        return ["must define a function transform(df) that returns a DataFrame"]
+    return []
 
 
 def validate_plan(plan: dict[str, Any], table_columns: list[str]) -> list[str]:
@@ -183,6 +208,9 @@ def validate_plan(plan: dict[str, Any], table_columns: list[str]) -> list[str]:
                 errors.append(label + ": unknown column " + str(op.get("column")))
             if not isinstance(op.get("value"), str):
                 errors.append(label + ": value must be a string")
+        elif kind == "custom_code":
+            for err in validate_custom_code(op.get("code")):
+                errors.append(label + ": " + err)
     return errors
 
 
@@ -190,7 +218,7 @@ def fetch_run_result(w: Any, preview_token: str) -> dict[str, Any] | None:
     """Latest cleaning_runs row for a preview token, or None."""
     statement = (
         "SELECT run_at, mode, silver_table, gold_table, before_rows, after_rows,"
-        " ops_json, status, message FROM " + CLEANING_RUNS_TABLE
+        " ops_json, diff_json, status, message FROM " + CLEANING_RUNS_TABLE
         + " WHERE preview_token = :token ORDER BY run_at DESC LIMIT 1"
     )
     parameters: list[StatementParameterListItem] = [_param("token", preview_token)]
@@ -201,6 +229,8 @@ def fetch_run_result(w: Any, preview_token: str) -> dict[str, Any] | None:
     row["before_rows"] = int(row["before_rows"])
     row["after_rows"] = int(row["after_rows"])
     row["ops"] = json.loads(row.get("ops_json") or "[]")
+    diff_raw = row.get("diff_json")
+    row["diff"] = json.loads(diff_raw) if diff_raw else None
     return row
 
 
@@ -239,6 +269,7 @@ def run_cleaner(w: Any, plan: dict[str, Any], mode: str) -> dict[str, Any]:
         "status": result.get("status"),
         "message": result.get("message") or "",
         "ops": result.get("ops") or [],
+        "diff": result.get("diff"),
     }
 
 

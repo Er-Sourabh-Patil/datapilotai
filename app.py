@@ -458,11 +458,32 @@ def render_clean() -> None:
             st.rerun()
 
     for i, op in enumerate(ops):
-        detail = {k: v for k, v in op.items() if k != "op"}
+        if op["op"] == "custom_code":
+            summary = "custom PySpark code (" + str(len(op.get("code") or "")) + " chars)"
+        else:
+            summary = "`" + json.dumps({k: v for k, v in op.items() if k != "op"}) + "`"
         col_a, col_b = st.columns([6, 1])
-        col_a.markdown(f"**{i + 1}. {cleaning_layer.OP_LABELS[op['op']]}** — `{detail}`")
+        col_a.markdown(f"**{i + 1}. {cleaning_layer.OP_LABELS[op['op']]}** — {summary}")
         if col_b.button("✕", key="rm" + str(i)):
             ops.pop(i)
+            st.session_state["clean_ops"] = ops
+            st.rerun()
+
+    # --- custom transformation editor (runs on the Databricks cleaner job) -
+    st.subheader("Custom transformation (PySpark)")
+    st.caption("Write a transform(df) function — df is a PySpark DataFrame; it runs on the Databricks cleaner job when you preview or execute.")
+    custom_code = st.text_area(
+        "Custom PySpark code",
+        value=st.session_state.get("custom_code_text") or cleaning_layer.CUSTOM_CODE_TEMPLATE,
+        height=220,
+        key="custom_code_text",
+    )
+    if st.button("Add custom transformation to plan", use_container_width=True):
+        code_errors = cleaning_layer.validate_custom_code(custom_code)
+        if code_errors:
+            st.error("Custom code invalid: " + " | ".join(code_errors))
+        else:
+            ops.append({"op": "custom_code", "code": custom_code})
             st.session_state["clean_ops"] = ops
             st.rerun()
 
@@ -516,6 +537,36 @@ def render_clean() -> None:
                      for e in preview["ops"]],
                     use_container_width=True, hide_index=True,
                 )
+            diff = preview.get("diff")
+            if diff:
+                st.subheader("Preview diff")
+                removed_n = diff.get("removed_count") or 0
+                added_n = diff.get("added_count") or 0
+                st.markdown(
+                    "<span style='color:#f85149;font-weight:bold'>− " + str(removed_n) + " rows removed</span>"
+                    " &nbsp;&nbsp; <span style='color:#3fb950;font-weight:bold'>+ " + str(added_n) + " rows added</span>",
+                    unsafe_allow_html=True,
+                )
+                schema_diff = diff.get("schema_diff") or {}
+                schema_rows = (
+                    [{"change": "− removed", "column": c, "detail": ""} for c in schema_diff.get("removed_columns", [])]
+                    + [{"change": "+ added", "column": c, "detail": ""} for c in schema_diff.get("added_columns", [])]
+                    + [{"change": "~ type changed", "column": t["column"], "detail": t["from"] + " → " + t["to"]}
+                       for t in schema_diff.get("type_changed", [])]
+                )
+                if schema_rows:
+                    st.caption("Schema changes")
+                    st.dataframe(schema_rows, use_container_width=True, hide_index=True)
+                removed_sample = diff.get("removed_sample") or []
+                added_sample = diff.get("added_sample") or []
+                if removed_sample:
+                    with st.expander("− Removed rows (" + str(len(removed_sample)) + " shown)", expanded=False):
+                        st.dataframe(removed_sample, use_container_width=True)
+                if added_sample:
+                    with st.expander("+ Added rows (" + str(len(added_sample)) + " shown)", expanded=False):
+                        st.dataframe(added_sample, use_container_width=True)
+                if not removed_sample and not added_sample and removed_n == 0 and added_n == 0:
+                    st.success("No row-level changes on common columns.")
             st.info("Nothing was written — approving this plan publishes the Gold table (Phase 6).")
 
     st.divider()
