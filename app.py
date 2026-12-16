@@ -116,7 +116,7 @@ under your explicit approval into analytics-ready **Gold** tables.
 | PySpark Bronze → Silver | 3 | ✅ done |
 | Data profiling | 4 | ✅ done |
 | Cleaning plans & preview | 5 | ✅ done |
-| Approval & Gold publish | 6 | ⏳ next |
+| Approval & Gold publish | 6 | ✅ done |
 | Agents & dashboards | 7–10 | ⏳ planned |
 """
     )
@@ -506,6 +506,7 @@ def render_clean() -> None:
                 st.session_state["clean_preview"] = None
                 st.error(f"Preview failed: {exc}")
             else:
+                st.session_state["clean_preview_plan"] = json.dumps(plan, sort_keys=True)
                 st.session_state["clean_preview"] = result
                 st.rerun()
     if col2.button("Save plan as draft", use_container_width=True):
@@ -566,7 +567,40 @@ def render_clean() -> None:
                         st.dataframe(added_sample, use_container_width=True)
                 if not removed_sample and not added_sample and removed_n == 0 and added_n == 0:
                     st.success("No row-level changes on common columns.")
-            st.info("Nothing was written — approving this plan publishes the Gold table (Phase 6).")
+            st.info("Nothing was written — approve below to publish the Gold table.")
+            # --- approval: publish to Gold (explicit user approval required) ---
+            st.subheader("Approve & publish to Gold")
+            if st.session_state.get("clean_preview_plan") != json.dumps(plan, sort_keys=True):
+                st.warning("The plan changed since this preview — run Validate & preview again before approving.")
+            else:
+                st.caption(
+                    "Publishes `" + plan["silver_table"] + "` → `" + plan["gold_table"]
+                    + "` (overwrites that Gold table if it exists). This is the only step that writes data."
+                )
+                approved = st.checkbox(
+                    "I approve publishing this cleaned result as the Gold table `" + plan["gold_table"] + "`"
+                )
+                if st.button("Approve & publish to Gold", type="primary", use_container_width=True,
+                             disabled=not approved):
+                    try:
+                        with st.spinner("Running execute job (writes the Gold table)…"):
+                            pub = cleaning_layer.run_cleaner(get_client(), plan, "execute")
+                    except Exception as exc:  # noqa: BLE001
+                        st.error(f"Publish failed: {exc}")
+                    else:
+                        if pub.get("state") == "SUCCESS" and pub.get("status") == "executed":
+                            try:
+                                cleaning_layer.save_publication(get_client(), project, plan, pub)
+                            except Exception as exc:  # noqa: BLE001
+                                st.warning(
+                                    "Gold published, but the audit row could not be saved: " + str(exc)
+                                    + " (the app service principal needs MODIFY on gold_publications)"
+                                )
+                            else:
+                                st.success("✅ Gold published: `" + plan["gold_table"] + "` ("
+                                           + f"{pub['after_rows']:,}" + " rows)")
+                        else:
+                            st.error("Publish job failed: " + str(pub.get("message")))
 
     st.divider()
     st.subheader("Saved cleaning plans")
@@ -579,6 +613,18 @@ def render_clean() -> None:
         st.dataframe(plans, use_container_width=True, hide_index=True)
     else:
         st.info("No saved plans yet for this project.")
+
+    st.divider()
+    st.subheader("Published Gold tables")
+    try:
+        pubs = cleaning_layer.fetch_publications(get_client(), project)
+    except Exception as exc:  # noqa: BLE001
+        st.warning(f"Could not load publications: {exc}")
+        return
+    if pubs:
+        st.dataframe(pubs, use_container_width=True, hide_index=True)
+    else:
+        st.info("No Gold tables published yet for this project.")
 
 
 def render_placeholder(label: str) -> None:

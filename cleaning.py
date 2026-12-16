@@ -309,3 +309,48 @@ def fetch_plans(w: Any, project: str, limit: int = 20) -> list[dict[str, Any]]:
         _param("project", safe_name(project))
     ]
     return _rows(_run_sql(w, get_warehouse_id(w), statement, parameters))
+
+
+GOLD_PUBLICATIONS_TABLE = CATALOG + "." + SCHEMA + ".gold_publications"
+
+
+def save_publication(
+    w: Any,
+    project: str,
+    plan: dict[str, Any],
+    result: dict[str, Any],
+) -> None:
+    """Record an approved Gold publish in the audit table."""
+    try:
+        published_by = w.current_user.me().user_name
+    except Exception:  # noqa: BLE001 - audit field is best-effort
+        published_by = "unknown"
+    statement = (
+        "INSERT INTO " + GOLD_PUBLICATIONS_TABLE
+        + " VALUES (current_timestamp(), :project, :silver_table, :gold_table,"
+        " :run_id, :before_rows, :after_rows, :ops_json, :published_by)"
+    )
+    parameters: list[StatementParameterListItem] = [
+        _param("project", safe_name(project)),
+        _param("silver_table", plan["silver_table"]),
+        _param("gold_table", plan["gold_table"]),
+        _param("run_id", str(result.get("run_id") or "")),
+        _param("before_rows", int(result.get("before_rows") or 0)),
+        _param("after_rows", int(result.get("after_rows") or 0)),
+        _param("ops_json", json.dumps(result.get("ops") or [])),
+        _param("published_by", published_by),
+    ]
+    _run_sql(w, get_warehouse_id(w), statement, parameters)
+
+
+def fetch_publications(w: Any, project: str, limit: int = 20) -> list[dict[str, Any]]:
+    """Published Gold tables for a project (newest first)."""
+    statement = (
+        "SELECT published_at, silver_table, gold_table, run_id, after_rows, published_by FROM "
+        + GOLD_PUBLICATIONS_TABLE + " WHERE project_name = :project"
+        " ORDER BY published_at DESC LIMIT " + str(int(limit))
+    )
+    parameters: list[StatementParameterListItem] = [
+        _param("project", safe_name(project))
+    ]
+    return _rows(_run_sql(w, get_warehouse_id(w), statement, parameters))
