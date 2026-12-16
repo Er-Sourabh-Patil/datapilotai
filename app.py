@@ -216,24 +216,46 @@ def render_ingest() -> None:
         "as JSON. The response is validated (JSON parsed when possible) and the "
         "same 100 MB cap applies. Private/loopback hosts are blocked."
     )
+    preset_names = ["Custom URL…"] + list(bronze.API_PRESETS)
+
+    def _apply_preset() -> None:
+        spec = bronze.API_PRESETS.get(st.session_state.get("api_preset_select") or "")
+        if spec:
+            st.session_state["api_url_widget"] = spec["url"]
+            st.session_state["auth_style_widget"] = spec["style"]
+            st.session_state["api_source_name_widget"] = spec["name_hint"]
+
+    preset = st.selectbox(
+        "Quick-start: pick a well-known API (finance, medical, open data…)",
+        preset_names,
+        key="api_preset_select",
+        on_change=_apply_preset,
+    )
+    spec = bronze.API_PRESETS.get(preset or "")
+    if spec:
+        st.caption("ℹ️ " + spec["note"])
+
     with st.form("api_ingest_form"):
         api_url = st.text_input(
-            "API URL",
-            placeholder="https://api.example.com/v1/items?page=1",
+            "API URL (must be the endpoint that returns JSON — not the site homepage)",
+            key="api_url_widget",
         )
         col_k, col_s = st.columns([3, 2])
         api_key = col_k.text_input(
             "API key (optional — masked, never stored or logged)",
             type="password",
-            help="Sent only as a request header on the fetch. It is not written "
+            help="Sent only on the fetch request. It is not written "
             "to Bronze metadata, notes, or any audit table.",
         )
         auth_style = col_s.selectbox(
             "Send key as",
-            ["X-API-Key header (OpenAQ, PurpleAir…)",
+            ["No key",
+             "X-API-Key header (OpenAQ, PurpleAir…)",
              "Authorization: Bearer",
              "Authorization: ApiKey",
-             "x-api-key header (lowercase)"],
+             "x-api-key header (lowercase)",
+             "Query param: apikey (Alpha Vantage…)"],
+            key="auth_style_widget",
         )
         col_h, col_p = st.columns(2)
         api_headers = col_h.text_area(
@@ -246,29 +268,20 @@ def render_ingest() -> None:
         )
         api_name = st.text_input(
             "Source name (used for the Bronze file name)",
-            placeholder="items_page1",
+            key="api_source_name_widget",
         )
         submitted = st.form_submit_button("Fetch & land in Bronze", type="primary")
     if submitted:
-        headers = params = None
+        extra_headers = None
+        params = None
         parse_error = None
-        if api_key.strip():
-            key = api_key.strip()
-            if auth_style.startswith("X-API-Key"):
-                headers = {"X-API-Key": key}
-            elif auth_style.startswith("x-api-key"):
-                headers = {"x-api-key": key}
-            elif auth_style.endswith("Bearer"):
-                headers = {"Authorization": "Bearer " + key}
-            else:
-                headers = {"Authorization": "ApiKey " + key}
         if api_headers.strip():
             try:
-                headers = json.loads(api_headers)
-                if not isinstance(headers, dict):
-                    parse_error = "Headers must be a JSON object."
+                extra_headers = json.loads(api_headers)
+                if not isinstance(extra_headers, dict):
+                    parse_error = "Extra headers must be a JSON object."
             except json.JSONDecodeError as exc:
-                parse_error = "Headers are not valid JSON: " + str(exc)
+                parse_error = "Extra headers are not valid JSON: " + str(exc)
         if not parse_error and api_params.strip():
             try:
                 params = json.loads(api_params)
@@ -276,8 +289,29 @@ def render_ingest() -> None:
                     parse_error = "Query params must be a JSON object."
             except json.JSONDecodeError as exc:
                 parse_error = "Query params are not valid JSON: " + str(exc)
+        headers = dict(extra_headers) if extra_headers else {}
+        key = api_key.strip()
+        if not parse_error and key:
+            if auth_style.startswith("X-API-Key"):
+                headers["X-API-Key"] = key
+            elif auth_style.startswith("x-api-key"):
+                headers["x-api-key"] = key
+            elif auth_style.endswith("Bearer"):
+                headers["Authorization"] = "Bearer " + key
+            elif auth_style.startswith("Authorization: ApiKey"):
+                headers["Authorization"] = "ApiKey " + key
+            elif auth_style.startswith("Query param:"):
+                qname = auth_style.split(":", 1)[1].strip().split(" ")[0]
+                params = {**(params or {}), qname: key}
+        headers = headers or None
+        needs_key = bool(spec and spec.get("key_required"))
         if parse_error:
             st.error(parse_error)
+        elif needs_key and not key:
+            st.error(
+                "This API requires an API key — paste it above. See the preset "
+                "note for where to get a free key."
+            )
         else:
             with st.spinner("Fetching the API response…"):
                 fetched = bronze.fetch_api_response(api_url, headers, params)

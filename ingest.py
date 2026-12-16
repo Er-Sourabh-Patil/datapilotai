@@ -447,6 +447,82 @@ _BLOCKED_HOSTS = re.compile(
 )
 
 
+# Curated quick-start sources: major finance, medical and open-data APIs.
+# style must exactly match one of the app's "Send key as" options.
+API_PRESETS = {
+    "OpenAQ — global air quality (key required)": {
+        "url": "https://api.openaq.org/v3/locations?limit=25",
+        "style": "X-API-Key header (OpenAQ, PurpleAir…)",
+        "key_required": True,
+        "name_hint": "openaq_locations",
+        "note": "v3 API; free key at explore.openaq.org. The old /v2/ endpoints are retired (HTTP 410).",
+    },
+    "Frankfurter — ECB exchange rates (finance, no key)": {
+        "url": "https://api.frankfurter.app/latest?from=USD&to=EUR,GBP,INR",
+        "style": "No key",
+        "key_required": False,
+        "name_hint": "fx_ecb_rates",
+        "note": "European Central Bank daily reference rates.",
+    },
+    "ExchangeRate-API — live FX rates (finance, no key)": {
+        "url": "https://open.er-api.com/v6/latest/USD",
+        "style": "No key",
+        "key_required": False,
+        "name_hint": "fx_live_rates",
+        "note": "Live mid-market rates for 160+ currencies.",
+    },
+    "Alpha Vantage — stocks & FX (finance, key required)": {
+        "url": "https://www.alphavantage.co/query?function=GLOBAL_QUOTE&symbol=IBM",
+        "style": "Query param: apikey (Alpha Vantage…)",
+        "key_required": True,
+        "name_hint": "alphavantage_quote",
+        "note": "Free key at alphavantage.co — the key travels in the apikey query param, never in the stored URL.",
+    },
+    "CoinGecko — crypto prices (finance, no key)": {
+        "url": "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum&vs_currencies=usd,inr",
+        "style": "No key",
+        "key_required": False,
+        "name_hint": "crypto_prices",
+        "note": "Simple spot prices; add ids/vs_currencies params as needed.",
+    },
+    "openFDA — drug adverse events (medical, no key)": {
+        "url": "https://api.fda.gov/drug/event.json?limit=25",
+        "style": "No key",
+        "key_required": False,
+        "name_hint": "openfda_drug_events",
+        "note": "FDA FAERS adverse-event reports; try /drug/label.json or /food/enforcement.json too.",
+    },
+    "ClinicalTrials.gov — studies (medical, no key)": {
+        "url": "https://clinicaltrials.gov/api/v2/studies?pageSize=25",
+        "style": "No key",
+        "key_required": False,
+        "name_hint": "clinical_trials",
+        "note": "Global registry of clinical studies; filter with query.term=…",
+    },
+    "RxNav — drug information (medical, no key)": {
+        "url": "https://rxnav.nlm.nih.gov/REST/drugs.json?name=paracetamol",
+        "style": "No key",
+        "key_required": False,
+        "name_hint": "rxnav_drugs",
+        "note": "NIH RxNorm drug lookup; change the name= param.",
+    },
+    "WHO GHO — health indicators (medical, no key)": {
+        "url": "https://ghoapi.azureedge.net/api/NCD_BMI_18C?$top=25",
+        "style": "No key",
+        "key_required": False,
+        "name_hint": "who_gho",
+        "note": "WHO Global Health Observatory; swap the indicator code (see ghoapi.azureedge.net).",
+    },
+    "JSONPlaceholder — demo data (no key)": {
+        "url": "https://jsonplaceholder.typicode.com/users",
+        "style": "No key",
+        "key_required": False,
+        "name_hint": "demo_users",
+        "note": "Fake REST API — safe for testing the whole pipeline.",
+    },
+}
+
+
 def _assert_public_host(url: str) -> str:
     """SSRF guard: only public http(s) targets, resolved to public IPs.
 
@@ -555,6 +631,17 @@ def fetch_api_response(
             return report
         if not data:
             report["error"] = "API response is empty."
+            return report
+        # Webpage guard: the URL must be an API endpoint, not a site homepage.
+        ctype = (report["content_type"] or "").lower()
+        head = data[:512].lstrip().lower()
+        if "text/html" in ctype or head.startswith(b"<!doctype html") or head.startswith(b"<html"):
+            report["error"] = (
+                "The endpoint returned a webpage (HTML), not API data. Use the "
+                "API endpoint URL — usually it includes a version path such as "
+                "/v3/... and returns JSON (e.g. https://api.openaq.org/v3/locations), "
+                "not the site homepage."
+            )
             return report
         report["data"] = data
         report["size_bytes"] = len(data)
