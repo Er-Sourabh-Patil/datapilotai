@@ -447,6 +447,42 @@ _BLOCKED_HOSTS = re.compile(
 )
 
 
+def _assert_public_host(url: str) -> str:
+    """SSRF guard: only public http(s) targets, resolved to public IPs.
+
+    Blocks non-http schemes, loopback/private/link-local/reserved hostnames
+    (including .local/.internal) and any host whose DNS resolves to a
+    non-global address — so internal services and cloud metadata endpoints
+    cannot be reached even via a DNS alias.
+    """
+    import ipaddress
+    import socket
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("URL must start with http:// or https://.")
+    host = (parsed.hostname or "").lower()
+    if not host or _BLOCKED_HOSTS.match(host) or host.endswith(".local") or host.endswith(".internal"):
+        raise ValueError("Blocked host — only public API endpoints are allowed.")
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80))
+    except socket.gaierror as exc:
+        raise ValueError("Cannot resolve host: " + str(exc)) from exc
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_reserved
+            or ip.is_multicast
+            or ip.is_unspecified
+        ):
+            raise ValueError("Blocked host — resolves to a non-public address.")
+    return url
+
+
 def fetch_api_response(
     url: str,
     headers: dict[str, str] | None = None,
@@ -456,8 +492,9 @@ def fetch_api_response(
     """Fetch a public HTTP(S) API response. Returns a report; never raises.
 
     Same 100 MB cap as uploads; JSON is parsed when possible so "System
-    validates ... API responses" holds. A basic SSRF guard blocks loopback,
-    private and link-local targets — only public endpoints are allowed.
+    validates ... API responses" holds. Redirects are followed manually and
+    every hop re-validated by the SSRF guard, so a redirect cannot be used
+    to reach internal services.
     """
     report: dict[str, Any] = {
         "url": url, "ok": False, "error": None, "status_code": None,
@@ -466,31 +503,40 @@ def fetch_api_response(
     if not isinstance(url, str) or not url.strip():
         report["error"] = "API URL is required."
         return report
-    url = url.strip()
-    if not url.lower().startswith(("http://", "https://")):
-        report["error"] = "URL must start with http:// or https://."
-        return report
-    from urllib.parse import urlparse
-
-    host = (urlparse(url).hostname or "").lower()
-    if (
-        not host
-        or _BLOCKED_HOSTS.match(host)
-        or host.endswith(".local")
-        or host.endswith(".internal")
-    ):
-        report["error"] = "Blocked host — only public API endpoints are allowed."
-        return report
     try:
         import requests
 
-        with requests.get(
-            url,
-            headers={**({"User-Agent": "DataPilotAI/1.0"}), **(headers or {})},
-            params=params or None,
-            timeout=timeout_s,
-            stream=True,
-        ) as resp:
+        current_url = url.strip()
+        resp = None
+        for _hop in range(4):  # follow up to 3 redirects, re-validating each hop
+            try:
+                _assert_public_host(current_url)
+            except ValueError as exc:
+                report["error"] = str(exc)
+                return report
+            resp = requests.get(
+                current_url,
+                headers={**({"User-Agent": "DataPilotAI/1.0"}), **(headers or {})},
+                params=params if _hop == 0 else None,
+                timeout=timeout_s,
+                stream=True,
+                allow_redirects=False,
+            )
+            if resp.is_redirect or resp.is_permanent_redirect:
+                location = resp.headers.get("location", "")
+                if not location:
+                    break
+                from urllib.parse import urljoin
+
+                current_url = urljoin(current_url, location)
+                resp.close()
+                resp = None
+                continue
+            break
+        if resp is None:
+            report["error"] = "Too many redirects."
+            return report
+        with resp:
             report["status_code"] = resp.status_code
             report["content_type"] = resp.headers.get("content-type", "")
             chunks: list[bytes] = []
