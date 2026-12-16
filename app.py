@@ -1263,10 +1263,20 @@ def render_placeholder(label: str) -> None:
 def main() -> None:
     page_label = sidebar()
     renderer = PAGES[page_label][2]
-    if renderer == "render_placeholder":
-        render_placeholder(page_label)
-    else:
-        globals()[renderer]()
+    try:
+        if renderer == "render_placeholder":
+            render_placeholder(page_label)
+        else:
+            globals()[renderer]()
+    except Exception as exc:  # noqa: BLE001 - last-resort page guard
+        st.error(
+            "Something went wrong on this page: " + str(exc)
+            + "\n\nCheck the details below, fix the issue and rerun. "
+            "If it is a permissions or connectivity error, retry after a "
+            "minute — the app may have woken up its compute."
+        )
+        with st.expander("Error details"):
+            st.code(__import__("traceback").format_exc(), language="text")
 
 
 if __name__ == "__main__":
