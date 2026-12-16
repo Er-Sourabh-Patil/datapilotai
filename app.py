@@ -543,9 +543,8 @@ def render_clean() -> None:
                 removed_n = diff.get("removed_count") or 0
                 added_n = diff.get("added_count") or 0
                 st.markdown(
-                    "<span style='color:#f85149;font-weight:bold'>− " + str(removed_n) + " rows removed</span>"
-                    " &nbsp;&nbsp; <span style='color:#3fb950;font-weight:bold'>+ " + str(added_n) + " rows added</span>",
-                    unsafe_allow_html=True,
+                    "🔴 **− " + str(removed_n) + " rows removed**  "
+                    "  🟢 **+ " + str(added_n) + " rows added**"
                 )
                 schema_diff = diff.get("schema_diff") or {}
                 schema_rows = (
