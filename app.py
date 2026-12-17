@@ -132,7 +132,8 @@ under your explicit approval into analytics-ready **Gold** tables.
 | Hardening, docs, full E2E | 11 | ✅ done |
 | v2: project workspace foundation | 12 | ✅ done |
 | v2: multi-file ingestion | 13 | ✅ done |
-| v2: relationships + explorer | 14 | 🚧 in progress |
+| v2: relationships + explorer | 14 | ✅ done |
+| v2: advanced Spark processing | 15 | ✅ done |
 """
     )
 
@@ -753,6 +754,19 @@ def render_transform() -> None:
         "Silver applies schema + standardized column names; nulls and "
         "duplicates are handled later, in the cleaning phase."
     )
+    mode_label = st.selectbox(
+        "Processing mode (v2)",
+        [
+            "batch — full rebuild from this file",
+            "incremental — append only never-processed Bronze files (idempotent)",
+            "streaming — Auto Loader + checkpoint (csv/tsv/json/jsonl/txt)",
+        ],
+        help="batch rebuilds Silver from the one Bronze file; incremental appends "
+        "new landings of the same file and skips already-processed ones; "
+        "streaming processes the whole project directory for this file name "
+        "with a checkpoint, so reprocessed files are never read twice.",
+    )
+    mode = mode_label.split(" ", 1)[0]
 
     try:
         history = bronze.fetch_history(get_client(), project)
@@ -787,6 +801,7 @@ def render_transform() -> None:
                 result = silver_layer.run_silver_transform(
                     get_client(), project, chosen["volume_path"], chosen["file_name"],
                     file_format=chosen.get("file_format") or "csv",
+                    mode=mode,
                 )
             except Exception as exc:  # noqa: BLE001 - surface to user
                 st.error(f"Could not run the transform job: {exc}")
@@ -845,6 +860,7 @@ def render_transform() -> None:
                         r = silver_layer.run_silver_transform(
                             get_client(), project, f["volume_path"], f["file_name"],
                             file_format=str(f.get("file_format") or "csv"),
+                            mode=mode,
                         )
                         if r.get("state") == "SUCCESS":
                             registry_layer.update_file_status(
@@ -867,6 +883,19 @@ def render_transform() -> None:
                     use_container_width=True,
                     hide_index=True,
                 )
+
+    st.divider()
+    st.subheader("Recent processing runs (measured metrics)")
+    st.caption("All numbers are measured by the PySpark job (Spark counts, file sizes, Delta history) — never estimated.")
+    try:
+        mrows = silver_layer.list_processing_metrics(get_client(), project)
+    except Exception as exc:  # noqa: BLE001 - non-critical
+        st.warning(f"Could not load processing metrics: {exc}")
+        return
+    if mrows:
+        st.dataframe(mrows, use_container_width=True, hide_index=True)
+    else:
+        st.info("No processing runs recorded yet — run a transform above.")
 
     st.divider()
     st.subheader("Silver tables for this project")

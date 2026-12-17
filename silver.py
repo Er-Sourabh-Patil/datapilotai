@@ -25,10 +25,13 @@ from ingest import (
 )
 
 TRANSFORM_METADATA_TABLE = CATALOG + "." + SCHEMA + ".transform_metadata"
+PROCESSING_METRICS_TABLE = CATALOG + "." + SCHEMA + ".processing_metrics"
 SILVER_JOB_ID = 1081465578189338
 SILVER_TABLE_PATTERN = re.compile(r"workspace\.datapilotai\.silver_[a-z0-9][a-z0-9_]*")
 POLL_SECONDS = 5
-POLL_TIMEOUT_S = 600
+POLL_TIMEOUT_S = 1500
+PROCESSING_MODES = ("batch", "incremental", "streaming")
+STREAM_FORMATS = ("csv", "tsv", "json", "jsonl", "txt")
 
 
 def _table_safe(name: str) -> str:
@@ -74,14 +77,31 @@ def run_silver_transform(
     volume_path: str,
     file_name: str,
     file_format: str = "csv",
+    mode: str = "batch",
 ) -> dict[str, Any]:
-    """Trigger the PySpark Bronze→Silver job and wait for it to finish."""
+    """Trigger the PySpark Bronze→Silver job and wait for it to finish.
+
+    Modes (v2 Phase 4): batch rebuilds the Silver table from this file;
+    incremental appends only never-processed Bronze files (idempotent);
+    streaming runs a checkpointed Auto Loader pass over the project
+    directory filtered to this file name.
+    """
+    mode = (mode or "batch").strip().lower()
+    if mode not in PROCESSING_MODES:
+        raise ValueError("unsupported transform mode: " + mode)
+    fmt = (file_format or "csv").strip().lower()
+    if mode == "streaming" and fmt not in STREAM_FORMATS:
+        raise ValueError(
+            "streaming mode supports " + ", ".join(STREAM_FORMATS) + " only"
+        )
     silver_table = derive_silver_table(project, file_name)
     params = {
         "project": safe_name(project),
         "silver_table": silver_table,
         "volume_path": volume_path,
-        "file_format": (file_format or "csv").strip().lower(),
+        "file_format": fmt,
+        "mode": mode,
+        "file_name": str(file_name).strip(),
     }
     run = w.jobs.run_now(job_id=SILVER_JOB_ID, notebook_params=params)
     run_id = run.run_id
@@ -115,6 +135,23 @@ def list_silver_tables(w: Any, project: str) -> list[dict[str, Any]]:
         "transformed_at FROM "
         + TRANSFORM_METADATA_TABLE
         + " WHERE project_name = :project ORDER BY transformed_at DESC"
+    )
+    parameters: list[StatementParameterListItem] = [
+        _param("project", safe_name(project))
+    ]
+    return _rows(_run_sql(w, get_warehouse_id(w), statement, parameters))
+
+
+def list_processing_metrics(
+    w: Any, project: str, limit: int = 20
+) -> list[dict[str, Any]]:
+    """Recent MEASURED processing-run metrics for a project (v2 Phase 4)."""
+    statement = (
+        "SELECT ts, silver_table, mode, bronze_path, records_in, records_out, "
+        "input_bytes, files_written, duration_s, status FROM "
+        + PROCESSING_METRICS_TABLE
+        + " WHERE project_name = :project ORDER BY ts DESC LIMIT "
+        + str(max(1, min(limit, 50)))
     )
     parameters: list[StatementParameterListItem] = [
         _param("project", safe_name(project))
