@@ -18,6 +18,7 @@ import dashboards as dashboard_layer
 import ingest as bronze
 import profile as profiler
 import registry as registry_layer
+import relationships as relationship_layer
 import silver as silver_layer
 
 st.set_page_config(
@@ -33,6 +34,7 @@ PAGES = {
     "Projects": ("📁", "1", "render_projects"),
     "Ingest": ("📥", "2", "render_ingest"),
     "Datasets": ("🗂️", "2", "render_datasets"),
+    "Relationships": ("🕸️", "3", "render_relationships"),
     "Transform": ("⚙️", "3", "render_transform"),
     "Profile": ("🔍", "4", "render_profile"),
     "Clean & Approve": ("🧹", "5", "render_clean"),
@@ -128,7 +130,9 @@ under your explicit approval into analytics-ready **Gold** tables.
 | Manual dashboards (Plotly) | 9 | ✅ done |
 | AI dashboards & insights | 10 | ✅ done |
 | Hardening, docs, full E2E | 11 | ✅ done |
-| v2: project workspace foundation | 12 | 🚧 in progress |
+| v2: project workspace foundation | 12 | ✅ done |
+| v2: multi-file ingestion | 13 | ✅ done |
+| v2: relationships + explorer | 14 | 🚧 in progress |
 """
     )
 
@@ -596,6 +600,144 @@ def render_datasets() -> None:
                 st.dataframe(rows, use_container_width=True, hide_index=True)
             else:
                 st.caption("No files registered in this dataset yet.")
+
+
+# --- Relationships page (v2 Phase 3) --------------------------------------
+def render_relationships() -> None:
+    st.title("🕸️ Relationship Explorer")
+    st.caption(
+        "Value-validated relationship discovery for dataset groups. Candidates "
+        "are computed from real data (uniqueness, value overlap, join row counts); "
+        "you approve or reject each one. The AI explains entities - it never decides relationships."
+    )
+    project = st.session_state.get("active_project")
+    if not project:
+        st.warning("Create or select a project in the sidebar first.")
+        return
+    w = get_client()
+    try:
+        dsets = registry_layer.list_datasets(w, project)
+    except Exception as exc:  # noqa: BLE001 - surface to user
+        st.error("Could not load datasets: " + str(exc))
+        return
+    if not dsets:
+        st.info("No datasets yet - create one on the Ingest page and transform it first.")
+        return
+    dsel = st.selectbox("Dataset", [d["dataset_name"] for d in dsets])
+
+    if st.button("Discover relationships", type="primary"):
+        with st.spinner("Analyzing schemas, keys and value overlaps with SQL…"):
+            try:
+                st.session_state.rel_discovery = relationship_layer.discover_relationships(
+                    w, project, dsel
+                )
+                st.session_state.rel_dataset = dsel
+                st.session_state.pop("rel_explain", None)
+            except Exception as exc:  # noqa: BLE001 - surface to user
+                st.error("Discovery failed: " + str(exc))
+
+    discovery = (
+        st.session_state.get("rel_discovery")
+        if st.session_state.get("rel_dataset") == dsel
+        else None
+    )
+    if discovery is None:
+        st.info("Run discovery to analyze this dataset (it needs Silver tables).")
+        return
+
+    try:
+        saved = relationship_layer.list_relationships(w, project, dsel)
+    except Exception:
+        saved = []
+    saved_status = {}
+    for r in saved:
+        key = (r["left_table"], r["left_column"], r["right_table"], r["right_column"])
+        saved_status[key] = r["status"]
+
+    st.divider()
+    st.subheader("Tables and primary-key candidates")
+    for t in discovery["tables"]:
+        short = t["table"].split(".")[-1]
+        pk_text = ", ".join(t["pks"]) if t["pks"] else "none detected"
+        with st.expander(short + " — " + str(t["rows"]) + " rows | PK: " + pk_text):
+            st.dataframe(t["columns"], use_container_width=True, hide_index=True)
+
+    st.divider()
+    st.subheader("Candidate relationships (value-validated)")
+    st.caption("Sorted by confidence. Join risk flags pairs that multiply rows when joined.")
+    if not discovery["candidates"]:
+        st.info("No value-validated candidates found for this dataset.")
+    for idx, c in enumerate(discovery["candidates"]):
+        la = c["left_table"].split(".")[-1] + "." + c["left_column"]
+        rb = c["right_table"].split(".")[-1] + "." + c["right_column"]
+        key = (c["left_table"], c["left_column"], c["right_table"], c["right_column"])
+        state = saved_status.get(key)
+        badge = ""
+        if state == "approved":
+            badge = " | ✅ approved"
+        elif state == "rejected":
+            badge = " | 🚫 rejected"
+        title = (
+            la + "  " + c["cardinality"] + "  " + rb
+            + "  (confidence " + str(int(round(c["confidence"] * 100))) + "%)" + badge
+        )
+        with st.expander(title):
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Confidence", str(int(round(c["confidence"] * 100))) + "%")
+            m2.metric("Distinct overlap", str(c["overlap"]))
+            m3.metric("Join row count", str(c["join_rows"]))
+            m4.metric("Row growth", str(round(c["growth_factor"], 2)) + "x")
+            if c["join_risk"]:
+                st.warning(
+                    "Join risk: joining these tables multiplies rows ("
+                    + str(round(c["growth_factor"], 2)) + "x). Check the cardinality before analytics."
+                )
+            st.caption(
+                "Orphan values - left: " + str(c["orphans_left"])
+                + ", right: " + str(c["orphans_right"])
+                + " | overlap ratio: " + str(c["overlap_ratio"])
+            )
+            b1, b2 = st.columns(2)
+            if b1.button("Approve", key="rel_ok_" + str(idx), type="primary",
+                         disabled=(state == "approved")):
+                try:
+                    relationship_layer.set_relationship_status(w, project, dsel, c, "approved")
+                    st.rerun()
+                except Exception as exc:  # noqa: BLE001
+                    st.error("Could not save: " + str(exc))
+            if b2.button("Reject", key="rel_no_" + str(idx),
+                         disabled=(state == "rejected")):
+                try:
+                    relationship_layer.set_relationship_status(w, project, dsel, c, "rejected")
+                    st.rerun()
+                except Exception as exc:  # noqa: BLE001
+                    st.error("Could not save: " + str(exc))
+
+    approved = [r for r in saved if r["status"] == "approved"]
+    st.divider()
+    st.subheader("Approved relationship graph")
+    if not approved:
+        st.caption("No approved relationships yet - approve candidates above to build the graph.")
+    else:
+        for r in approved:
+            la = r["left_table"].split(".")[-1] + "." + r["left_column"]
+            rb = r["right_table"].split(".")[-1] + "." + r["right_column"]
+            st.markdown("- `" + la + "` — **" + r["cardinality"] + "** → `" + rb + "`")
+
+    st.divider()
+    st.subheader("Dataset understanding (AI)")
+    st.caption("Entity meanings and a dataset summary, grounded in the real schema facts above.")
+    if st.button("Explain this dataset"):
+        with st.spinner("Asking the model to describe the entities (grounded in real schema)…"):
+            try:
+                st.session_state.rel_explain = relationship_layer.explain_dataset(w, discovery)
+            except Exception as exc:  # noqa: BLE001 - surface to user
+                st.error("Explanation failed: " + str(exc))
+    explain = st.session_state.get("rel_explain")
+    if explain:
+        st.markdown(explain["summary"])
+        if explain["entities"]:
+            st.dataframe(explain["entities"], use_container_width=True, hide_index=True)
 
 
 def render_transform() -> None:
