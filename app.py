@@ -32,6 +32,7 @@ PAGES = {
     "Home": ("🏠", "1", "render_home"),
     "Projects": ("📁", "1", "render_projects"),
     "Ingest": ("📥", "2", "render_ingest"),
+    "Datasets": ("🗂️", "2", "render_datasets"),
     "Transform": ("⚙️", "3", "render_transform"),
     "Profile": ("🔍", "4", "render_profile"),
     "Clean & Approve": ("🧹", "5", "render_clean"),
@@ -267,6 +268,40 @@ def render_ingest() -> None:
         "(.xlsx) and JSON / JSON Lines."
     )
 
+    # v2 Phase 2: dataset groups - related files ingested as one unit.
+    try:
+        dsets = registry_layer.list_datasets(get_client(), project)
+    except Exception:
+        dsets = []
+    ds_options = ["(single files - no dataset)"] + [d["dataset_name"] for d in dsets] + ["➕ New dataset…"]
+    ds_label = st.selectbox("Dataset group", ds_options, key="ingest_dataset_select")
+    if ds_label == "➕ New dataset…":
+        with st.form("new_dataset_form", clear_on_submit=True):
+            nd1, nd2 = st.columns(2)
+            nd_name = nd1.text_input("Dataset name", placeholder="ecommerce_core")
+            nd_desc = nd2.text_input("Description", placeholder="related e-commerce tables")
+            if st.form_submit_button("Create dataset"):
+                if not nd_name.strip():
+                    st.warning("Enter a dataset name.")
+                else:
+                    try:
+                        registry_layer.register_dataset(get_client(), project, nd_name, nd_desc)
+                        st.session_state.ingest_dataset = nd_name.strip().lower()
+                        st.success("Dataset created - reselect it in the list above.")
+                        st.rerun()
+                    except ValueError as exc:
+                        st.error(str(exc))
+    elif ds_label == "(single files - no dataset)":
+        st.session_state.ingest_dataset = None
+    else:
+        st.session_state.ingest_dataset = ds_label
+        st.caption("Files landed now are registered into dataset: **" + ds_label + "**")
+    st.session_state.ingest_auto_transform = st.checkbox(
+        "Auto-run Silver transform after each landing (dataset mode)",
+        value=False,
+        help="Runs the PySpark Bronze to Silver job for each file right after it lands.",
+    )
+
     uploads = st.file_uploader(
         "Files to ingest",
         type=["csv", "tsv", "txt", "xlsx", "xls", "json", "jsonl", "ndjson"],
@@ -316,7 +351,45 @@ def render_ingest() -> None:
                             st.error(f"Ingestion failed: {exc}")
                         else:
                             st.session_state["last_ingest"] = result
-                            st.rerun()
+                            ds = st.session_state.get("ingest_dataset")
+                            if ds:
+                                try:
+                                    registry_layer.register_file(
+                                        get_client(), project, ds, upload.name,
+                                        result["volume_path"],
+                                        str(result.get("file_format") or "csv"),
+                                        result.get("size_bytes") or len(data),
+                                        status="landed",
+                                    )
+                                except Exception as exc:  # noqa: BLE001
+                                    st.warning(
+                                        "Landed, but dataset registration failed: " + str(exc)
+                                    )
+                            if ds and st.session_state.get("ingest_auto_transform"):
+                                with st.spinner("Silver transform for " + upload.name + "…"):
+                                    try:
+                                        tresult = silver_layer.run_silver_transform(
+                                            get_client(), project, result["volume_path"],
+                                            upload.name,
+                                            file_format=str(result.get("file_format") or "csv"),
+                                        )
+                                        if tresult.get("state") == "SUCCESS":
+                                            registry_layer.update_file_status(
+                                                get_client(), project, ds, upload.name, "silver"
+                                            )
+                                            st.success(
+                                                "Silver table ready: "
+                                                + str(tresult.get("silver_table"))
+                                            )
+                                        else:
+                                            st.error(
+                                                "Transform ended with state "
+                                                + str(tresult.get("state"))
+                                            )
+                                    except Exception as exc:  # noqa: BLE001
+                                        st.error("Auto Silver transform failed: " + str(exc))
+                            else:
+                                st.rerun()
 
     last = st.session_state.get("last_ingest")
     if last:
@@ -466,6 +539,65 @@ def render_ingest() -> None:
         st.info("No ingestions recorded for this project yet.")
 
 
+# --- Datasets page (v2 Phase 2) -------------------------------------------
+def render_datasets() -> None:
+    st.title("🗂️ Datasets")
+    st.caption(
+        "Dataset groups: related files ingested and transformed together. "
+        "Each file keeps its own Silver Delta table; relationships are discovered in a later phase."
+    )
+    project = st.session_state.get("active_project")
+    if not project:
+        st.warning("Create or select a project in the sidebar first.")
+        return
+    w = get_client()
+    try:
+        dsets = registry_layer.list_datasets(w, project)
+    except Exception as exc:
+        st.error("Could not load datasets: " + str(exc))
+        return
+    if not dsets:
+        st.info(
+            "No datasets yet. Go to Ingest, choose New dataset in the Dataset group "
+            "box, and upload related files into it."
+        )
+    for d in dsets:
+        name = d["dataset_name"]
+        try:
+            summary = registry_layer.dataset_summary(w, project, name)
+            files = registry_layer.list_dataset_files(w, project, name)
+        except Exception:
+            summary = None
+            files = []
+        with st.expander("🗂️ " + name + " - " + str(len(files)) + " file(s)"):
+            st.caption("Description: " + (d.get("description") or "-"))
+            if summary:
+                sc1, sc2, sc3 = st.columns(3)
+                sc1.metric("Files", summary["files"])
+                sc2.metric("Total size", str(round(summary["total_bytes"] / 1024.0, 1)) + " KB")
+                sc3.metric("Silver-ready", summary["statuses"].get("silver", 0))
+            rows = []
+            for f in files:
+                try:
+                    stab = silver_layer.derive_silver_table(project, f["file_name"])
+                except ValueError:
+                    stab = None
+                count = registry_layer.table_row_count(w, stab) if stab else None
+                rows.append(
+                    {
+                        "file": f["file_name"],
+                        "format": f.get("file_format"),
+                        "status": f.get("status"),
+                        "silver_table": stab or "-",
+                        "rows": count,
+                    }
+                )
+            if rows:
+                st.dataframe(rows, use_container_width=True, hide_index=True)
+            else:
+                st.caption("No files registered in this dataset yet.")
+
+
 def render_transform() -> None:
     st.title("⚙️ Transform — Bronze → Silver (PySpark)")
     project = st.session_state.get("active_project")
@@ -529,6 +661,70 @@ def render_transform() -> None:
     last = st.session_state.get("last_transform")
     if last:
         st.success(f"Last transform ✅ `{last['silver_table']}`")
+
+    st.divider()
+    st.subheader("Transform a whole dataset (v2)")
+    try:
+        dsets = registry_layer.list_datasets(get_client(), project)
+    except Exception:
+        dsets = []
+    if not dsets:
+        st.info("No dataset groups yet - create one on the Ingest page.")
+    else:
+        dsel = st.selectbox("Dataset to transform", [d["dataset_name"] for d in dsets])
+        try:
+            dfiles = registry_layer.list_dataset_files(get_client(), project, dsel)
+        except Exception:
+            dfiles = []
+        if not dfiles:
+            st.info("No files registered in this dataset yet - land files into it on the Ingest page.")
+        else:
+            pending = []
+            for f in dfiles:
+                try:
+                    stab = silver_layer.derive_silver_table(project, f["file_name"])
+                except ValueError:
+                    stab = None
+                pending.append((f, stab))
+            st.caption(str(len(pending)) + " file(s) in dataset " + dsel + ". Files transform sequentially - one serverless job each.")
+            prog = st.progress(0.0, text="Ready to transform " + dsel)
+            if st.button("Transform all files", type="primary"):
+                done = 0
+                results = []
+                for f, stab in pending:
+                    prog.progress(
+                        done / len(pending) if pending else 1.0,
+                        text="Transforming " + str(f["file_name"]),
+                    )
+                    try:
+                        if not stab:
+                            results.append([f["file_name"], "skipped", "no silver table name"])
+                            continue
+                        r = silver_layer.run_silver_transform(
+                            get_client(), project, f["volume_path"], f["file_name"],
+                            file_format=str(f.get("file_format") or "csv"),
+                        )
+                        if r.get("state") == "SUCCESS":
+                            registry_layer.update_file_status(
+                                get_client(), project, dsel, f["file_name"], "silver"
+                            )
+                            results.append([f["file_name"], "SUCCESS", r.get("silver_table", stab)])
+                        else:
+                            results.append([f["file_name"], str(r.get("state")), str(r.get("message", ""))])
+                    except Exception as exc:  # noqa: BLE001 - keep processing the rest
+                        results.append([f["file_name"], "failed", str(exc)])
+                    done += 1
+                    prog.progress(done / len(pending), text=str(done) + " / " + str(len(pending)) + " done")
+                ok = sum(1 for x in results if x[1] == "SUCCESS")
+                if results and ok == len(results):
+                    st.success("All " + str(ok) + " files transformed to Silver.")
+                else:
+                    st.warning(str(ok) + " of " + str(len(results)) + " succeeded - details:")
+                st.dataframe(
+                    [{"file": a, "status": b, "detail": c} for a, b, c in results],
+                    use_container_width=True,
+                    hide_index=True,
+                )
 
     st.divider()
     st.subheader("Silver tables for this project")

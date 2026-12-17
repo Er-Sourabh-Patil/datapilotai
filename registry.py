@@ -408,3 +408,61 @@ def fetch_ingestion_runs(w: Any, project: str | None = None, limit: int = 50) ->
         params or None,
     )
     return _rows(resp)
+
+
+# --- v2 Phase 2: dataset-group helpers ------------------------------------
+
+def update_file_status(
+    w: Any, project: str, dataset: str, file_name: str, status: str, notes: str = "",
+) -> bool:
+    # Update the most recent dataset_files row for this file. True if updated.
+    try:
+        safe = _safe_project(project)
+        ds = _safe_project(dataset)
+        rows = _rows(_run_sql(
+            w,
+            "SELECT file_id FROM " + DATASET_FILES_TABLE
+            + " WHERE project_name = :p AND dataset_name = :d AND file_name = :f"
+            + " ORDER BY created_at DESC LIMIT 1",
+            [_param("p", safe), _param("d", ds), _param("f", str(file_name)[:200])],
+        ))
+        if not rows:
+            return False
+        _run_sql(
+            w,
+            "UPDATE " + DATASET_FILES_TABLE + " SET status = :status, notes = :notes"
+            " WHERE file_id = :id",
+            [
+                _param("status", str(status)[:24]),
+                _param("notes", str(notes or "")[:500]),
+                _param("id", rows[0]["file_id"]),
+            ],
+        )
+        return True
+    except Exception:  # noqa: BLE001 - status update is advisory
+        return False
+
+
+def table_row_count(w: Any, table: str) -> int | None:
+    # Row count for an existing table (best-effort; None if unreadable).
+    try:
+        resp = _run_sql(w, "SELECT count(*) AS n FROM " + str(table))
+        return int(float(_rows(resp)[0]["n"]))
+    except Exception:  # noqa: BLE001 - unreadable/missing table
+        return None
+
+
+def dataset_summary(w: Any, project: str, dataset: str) -> dict[str, Any]:
+    # Dataset-group overview: file count, total bytes, per-status counts.
+    files = list_dataset_files(w, project, dataset)
+    statuses: dict[str, int] = {}
+    total_bytes = 0
+    for f in files:
+        key = str(f.get("status") or "landed")
+        statuses[key] = statuses.get(key, 0) + 1
+        try:
+            total_bytes += int(float(f.get("size_bytes") or 0))
+        except (TypeError, ValueError):
+            pass
+    return {"files": len(files), "total_bytes": total_bytes, "statuses": statuses}
+
