@@ -17,6 +17,7 @@ import cleaning as cleaning_layer
 import dashboards as dashboard_layer
 import ingest as bronze
 import profile as profiler
+import registry as registry_layer
 import silver as silver_layer
 
 st.set_page_config(
@@ -29,6 +30,7 @@ st.set_page_config(
 # label -> (icon, phase, render function name)
 PAGES = {
     "Home": ("🏠", "1", "render_home"),
+    "Projects": ("📁", "1", "render_projects"),
     "Ingest": ("📥", "2", "render_ingest"),
     "Transform": ("⚙️", "3", "render_transform"),
     "Profile": ("🔍", "4", "render_profile"),
@@ -71,23 +73,22 @@ def sidebar() -> None:
     st.sidebar.divider()
     st.sidebar.subheader("Projects")
     projects = get_projects()
+    # v2: pull registered projects from Unity Catalog (best-effort)
+    try:
+        w = get_client()
+        for p in registry_layer.list_projects(w):
+            if p["name"] not in projects:
+                projects.append(p["name"])
+    except Exception:
+        pass  # registry unavailable -> fall back to session projects
     if projects:
         st.session_state.active_project = st.sidebar.selectbox(
             "Active project", projects
         )
     else:
-        st.sidebar.info("No projects yet — create one below.")
+        st.sidebar.info("No projects yet - create one on the Projects page.")
 
-    with st.sidebar.form("new_project", clear_on_submit=True):
-        name = st.text_input("New project name", placeholder="e.g. sales-demo")
-        if st.form_submit_button("Create project") and name.strip():
-            clean = name.strip()
-            if clean in projects:
-                st.sidebar.warning(f"Project '{clean}' already exists.")
-            else:
-                projects.append(clean)
-                st.session_state.active_project = clean
-                st.rerun()
+    st.sidebar.caption("Manage projects on the 📁 Projects page.")
 
     return page_label
 
@@ -125,6 +126,8 @@ under your explicit approval into analytics-ready **Gold** tables.
 | Multi-format + API ingestion | 8 | ✅ done |
 | Manual dashboards (Plotly) | 9 | ✅ done |
 | AI dashboards & insights | 10 | ✅ done |
+| Hardening, docs, full E2E | 11 | ✅ done |
+| v2: project workspace foundation | 12 | 🚧 in progress |
 """
     )
 
@@ -135,6 +138,114 @@ under your explicit approval into analytics-ready **Gold** tables.
         "→  approved Gold Delta  →  Plotly dashboards + insights",
         language="text",
     )
+
+
+# --- Projects page (v2 Phase 1) ------------------------------------------
+def render_projects() -> None:
+    # Project workspace: registry + per-project asset counts + run history.
+    st.title("📁 Projects")
+    st.caption(
+        "One project = one workspace: files, tables, cleaning history, "
+        "dashboards and audit trail in one place."
+    )
+    w = get_client()
+
+    with st.form("create_project_form", clear_on_submit=True):
+        c1, c2 = st.columns([1, 2])
+        name = c1.text_input("Project name", placeholder="lowercase_name")
+        desc = c2.text_input("Description", placeholder="What is this project about?")
+        if st.form_submit_button("Create project", type="primary"):
+            if not name.strip():
+                st.warning("Enter a project name.")
+            else:
+                try:
+                    result = registry_layer.create_project(w, name, desc)
+                    projects = get_projects()
+                    if result["name"] not in projects:
+                        projects.append(result["name"])
+                    st.session_state.active_project = result["name"]
+                    st.success("Created project: " + result["name"])
+                    st.rerun()
+                except ValueError as exc:
+                    st.error(str(exc))
+
+    st.divider()
+    st.subheader("Registered projects")
+
+    try:
+        registered = registry_layer.list_projects(w)
+    except Exception as exc:
+        st.error("Could not load projects: " + str(exc))
+        registered = []
+
+    if not registered:
+        st.info("No registered projects yet - create one above.")
+
+    for p in registered:
+        pname = p["name"]
+        counts = None
+        try:
+            counts = registry_layer.get_project_summary(w, pname)
+        except Exception:
+            counts = None
+        is_active = st.session_state.get("active_project") == pname
+        header = ("🎯 " if is_active else "") + pname
+        with st.expander(header, expanded=is_active):
+            m_left, m_right = st.columns(2)
+            m_left.caption("Created: " + str(p.get("created_at")))
+            m_left.caption(
+                "Description: " + (p.get("description") or "-")
+            )
+            m_right.caption("Project id: " + str(p.get("project_id")))
+            m_right.caption("Created by: " + str(p.get("created_by")))
+            if counts:
+                k1, k2, k3 = st.columns(3)
+                k1.metric("Files landed", counts.get("files_landed", 0))
+                k2.metric("Silver tables", counts.get("silver_tables", 0))
+                k3.metric("Gold tables", counts.get("gold_tables", 0))
+                k1.metric("Dashboards", counts.get("dashboards", 0))
+                k2.metric("Publications", counts.get("publications", 0))
+                k3.metric("Ingestion runs", counts.get("ingestion_runs", 0))
+            else:
+                st.caption("Asset counts unavailable for this project.")
+            if st.button("Set as active project", key="setactive_" + pname):
+                st.session_state.active_project = pname
+                if pname not in get_projects():
+                    get_projects().append(pname)
+                st.rerun()
+            try:
+                runs = registry_layer.fetch_ingestion_runs(w, pname, limit=5)
+            except Exception:
+                runs = []
+            if runs:
+                st.caption("Recent ingestion runs")
+                st.dataframe(runs, use_container_width=True, hide_index=True)
+            else:
+                st.caption("No ingestion runs recorded yet (new v2 audit trail).")
+
+    try:
+        legacy = registry_layer.legacy_project_names(w)
+    except Exception:
+        legacy = []
+    if legacy:
+        st.divider()
+        st.subheader("Legacy projects (v1 data, not yet registered)")
+        st.caption(
+            "These projects have ingested data but no workspace entry. "
+            "Register them to manage them here."
+        )
+        for lname in legacy:
+            lc1, lc2 = st.columns([3, 1])
+            lc1.write(lname)
+            if lc2.button("Register", key="register_" + lname):
+                try:
+                    registry_layer.create_project(w, lname, "imported from v1")
+                    if lname not in get_projects():
+                        get_projects().append(lname)
+                    st.success("Registered " + lname)
+                    st.rerun()
+                except ValueError as exc:
+                    st.error(str(exc))
 
 
 def render_ingest() -> None:

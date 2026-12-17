@@ -405,6 +405,7 @@ def ingest_file(
     uploaded_by: str | None = None,
 ) -> dict[str, Any]:
     """Validate + land any supported format in Bronze, write its audit row."""
+    started = time.time()
     report = validate_any(data, file_name)
     if not report["ok"]:
         raise ValueError(report["error"])
@@ -437,6 +438,25 @@ def ingest_file(
         _param("file_format", file_format),
     ]
     _run_sql(w, get_warehouse_id(w), statement, parameters)
+
+    # v2 Phase 1: run-level ingestion audit (best-effort, never blocks landing)
+    try:
+        import registry as registry_layer
+
+        registry_layer.log_ingestion_run(
+            w,
+            project,
+            "file",
+            file_name,
+            "batch",
+            "success",
+            records=report.get("n_rows"),
+            size_bytes=len(data),
+            duration_s=round(time.time() - started, 3),
+            notes={"volume_path": volume_path, "file_format": file_format},
+        )
+    except Exception:
+        pass
 
     return {**report, "volume_path": volume_path, "uploaded_by": uploaded_by}
 
@@ -698,6 +718,26 @@ def land_api_response(
         _param("notes", (url or "")[:500]),
     ]
     _run_sql(w, get_warehouse_id(w), statement, parameters)
+
+    # v2 Phase 1: run-level ingestion audit (best-effort, never blocks landing)
+    try:
+        import registry as registry_layer
+
+        registry_layer.log_ingestion_run(
+            w,
+            project,
+            "api",
+            source_name,
+            "api",
+            "success",
+            records=None,
+            size_bytes=len(data),
+            duration_s=None,
+            notes={"volume_path": volume_path, "url": (url or "")[:200]},
+        )
+    except Exception:
+        pass
+
     return {
         "volume_path": volume_path,
         "size_bytes": len(data),

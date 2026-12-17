@@ -174,6 +174,23 @@ def save_profile(w: Any, table: str, profile: dict[str, Any]) -> None:
     _run_sql(w, get_warehouse_id(w), statement, parameters)
 
 
+def fetch_latest_profile(w: Any, table: str) -> dict[str, Any] | None:
+    """Most recent saved profile (parsed JSON) for a Silver table, or None."""
+    table = _validate_table(table)
+    statement = (
+        "SELECT profile_json FROM " + PROFILING_METADATA_TABLE
+        + " WHERE silver_table = :silver_table"
+        + " ORDER BY profiled_at DESC LIMIT " + str(int(1))
+    )
+    parameters: list[StatementParameterListItem] = [
+        _param("silver_table", table)
+    ]
+    rows = _rows(_run_sql(w, get_warehouse_id(w), statement, parameters))
+    if not rows:
+        return None
+    return json.loads(rows[0]["profile_json"])
+
+
 def fetch_profiles(w: Any, table: str, limit: int = 10) -> list[dict[str, Any]]:
     """Recent saved profile snapshots for a Silver table (without the JSON)."""
     table = _validate_table(table)

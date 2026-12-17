@@ -215,6 +215,49 @@ def _run_agent(w: Any, profile: dict[str, Any], columns: list[str], allowed_ops:
     return {"suggestions": accepted, "rejected": rejected, "raw": content[:2000]}
 
 
+def _audited(agent_name: str):
+    # v2 Phase 1: audit trail for every agent call (best-effort, never raises
+    # into the app; a logging failure must never break the agent itself).
+    def deco(fn):
+        def wrapper(w, *args, **kwargs):
+            result = None
+            status = "success"
+            try:
+                result = fn(w, *args, **kwargs)
+                return result
+            except BaseException:
+                status = "failed"
+                raise
+            finally:
+                try:
+                    import registry as registry_layer
+
+                    input_ref = ""
+                    for a in args:
+                        if isinstance(a, dict) and a.get("table"):
+                            input_ref = "table:" + str(a["table"])
+                            break
+                    if not input_ref:
+                        for a in args:
+                            if isinstance(a, str) and a.startswith("workspace."):
+                                input_ref = "table:" + a
+                                break
+                    out = result if isinstance(result, dict) else {"raw": str(result)[:200]}
+                    registry_layer.log_agent_activity(
+                        w,
+                        agent_name,
+                        fn.__name__,
+                        input_ref=input_ref,
+                        output=out,
+                        status=status,
+                    )
+                except Exception:
+                    pass
+        return wrapper
+    return deco
+
+
+@_audited("schema_agent")
 def schema_agent(w: Any, profile: dict[str, Any], columns: list[str]) -> dict[str, Any]:
     """Suggest schema improvements: casts, renames, column drops."""
     return _run_agent(
@@ -225,6 +268,7 @@ def schema_agent(w: Any, profile: dict[str, Any], columns: list[str]) -> dict[st
     )
 
 
+@_audited("transformation_agent")
 def transformation_agent(w: Any, profile: dict[str, Any], columns: list[str]) -> dict[str, Any]:
     """Suggest row-level cleaning: nulls, duplicates, whitespace, fill values."""
     return _run_agent(
@@ -263,6 +307,7 @@ DASHBOARD_AGENT_SYSTEM = (
 )
 
 
+@_audited("dashboard_agent")
 def suggest_dashboard_charts(
     w: Any, request: str, gold_table: str, columns: list[dict[str, Any]]
 ) -> dict[str, Any]:
@@ -342,6 +387,7 @@ def _unverified_numbers(text: str, facts_text: str) -> list[str]:
     return missing
 
 
+@_audited("insights_agent")
 def insights_agent(w: Any, stats: dict[str, Any]) -> dict[str, Any]:
     """Business Insights Agent: facts snapshot -> verified insights.
 
